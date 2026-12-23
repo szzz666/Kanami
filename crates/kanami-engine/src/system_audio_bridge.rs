@@ -84,7 +84,7 @@ pub fn is_supported() -> bool {
 }
 
 /// 请求开始采集系统声音。会拉起 MediaProjection 授权框。
-pub fn request_start(mut on_samples: impl FnMut(Vec<f32>) + Send + 'static) -> bool {
+pub fn request_start(on_samples: impl FnMut(Vec<f32>) + Send + 'static) -> bool {
     *SINK.lock() = Some(Box::new(on_samples));
     let mut ok = false;
     with_env(|env| {
@@ -153,6 +153,37 @@ pub fn is_capturing() -> bool {
         Ok(())
     });
     r
+}
+
+/// 麦克风运行时权限是否已授予。
+pub fn has_microphone_permission() -> bool {
+    let mut granted = false;
+    with_env(|env| {
+        let act = activity(env)?;
+        let v = env.call_static_method(
+            "com/szzz666/kanami/MainActivity",
+            "hasMicrophonePermission",
+            "(Landroid/content/Context;)Z",
+            &[(&act).into()],
+        )?;
+        granted = v.z().unwrap_or(false);
+        Ok(())
+    });
+    granted
+}
+
+/// 拉起系统麦克风权限弹窗。
+pub fn request_microphone_permission() {
+    with_env(|env| {
+        let act = activity(env)?;
+        env.call_static_method(
+            "com/szzz666/kanami/MainActivity",
+            "requestMicrophonePermission",
+            "(Landroid/content/Context;)V",
+            &[(&act).into()],
+        )?;
+        Ok(())
+    });
 }
 
 /// 采集会话的停止标志。

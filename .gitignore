@@ -13,6 +13,7 @@ src-tauri/gen/
 
 # macOS
 .DS_Store
+.idea/
 
 # 本地自测产物
 *.log

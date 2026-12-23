@@ -28,6 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         mode: QualityMode::Standard,
         device_name: "Kanami 测试客户端".into(),
         device_id: "test-client-001".into(),
+        pin: None,
     };
 
     // 第一步：TCP 信令握手

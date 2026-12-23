@@ -219,34 +219,47 @@ impl QualityMode {
         match self {
             Self::Standard => ModeParams {
                 frame_ms: 20,
-                bitrate_bps: 96_000,
+                bitrate_bps: 384_000,
                 jitter_min_ms: 40,
                 jitter_max_ms: 120,
                 fec: true,
                 dtx: false,
                 vbr: false,
                 complexity: 10,
+                streams: 1,
+                low_delay: false,
             },
             Self::LowLatency => ModeParams {
                 frame_ms: 10,
                 bitrate_bps: 128_000,
                 // 低延迟档的缓冲不增长：守住延迟承诺，代价是弱网下丢音。
-                jitter_min_ms: 20,
-                jitter_max_ms: 20,
+                // 4 帧（40ms）而不是 2 帧：20ms 主循环每轮要消费 2 帧，
+                // 2 帧水位下真机 WiFi 抖动每秒欠载 4–5 次、听感断续；
+                // 30ms 仍会每秒欠载约 2 次；40ms 配合高水位仍低于 60ms 上限。
+                jitter_min_ms: 40,
+                jitter_max_ms: 40,
                 fec: false,
                 dtx: false,
                 vbr: false,
                 complexity: 5,
+                streams: 1,
+                low_delay: true,
             },
             Self::HighQuality => ModeParams {
-                frame_ms: 20,
-                bitrate_bps: 256_000,
-                jitter_min_ms: 60,
-                jitter_max_ms: 200,
+                // 单条 Opus 流（48kHz 立体声）码率上限约 510kbps。
+                // 高音质档要求 560–990kbps，所以把左右声道拆成两条单声道流，
+                // 每条 384kbps，合计 768kbps，落在要求区间内。
+                // 10ms 帧让单包更小（约 960 字节），避免超过局域网 MTU。
+                frame_ms: 10,
+                bitrate_bps: 768_000,
+                jitter_min_ms: 100,
+                jitter_max_ms: 900,
                 fec: true,
                 dtx: false,
-                vbr: true,
+                vbr: false,
                 complexity: 10,
+                streams: 2,
+                low_delay: false,
             },
         }
     }
@@ -271,6 +284,12 @@ pub struct ModeParams {
     pub vbr: bool,
     /// 编码复杂度 0–10。
     pub complexity: u8,
+    /// Opus 流数：1 = 普通立体声单流；2 = 左右声道各一条单声道流。
+    ///
+    /// 高音质档需要超过单流 ~510kbps 的上限，因此用两路单声道并行编码。
+    pub streams: u8,
+    /// 是否使用 Opus 低延迟应用模式（会议/语音向，牺牲一点压缩率换算法延迟）。
+    pub low_delay: bool,
 }
 
 impl ModeParams {
@@ -294,6 +313,9 @@ pub struct Hello {
     pub device_name: String,
     /// 稳定设备标识，用于「首次接入需确认」的白名单。
     pub device_id: String,
+    /// 播放端填写的 4 位配对码。音源端未开启 PIN 配对时忽略。
+    /// 旧客户端没有这个字段，编码时省略以保持兼容。
+    pub pin: Option<String>,
 }
 
 impl Hello {
@@ -303,7 +325,10 @@ impl Hello {
         if name.len() > u8::MAX as usize || id.len() > u8::MAX as usize {
             return Err(ProtoError::FieldTooLong);
         }
-        let mut out = Vec::with_capacity(5 + name.len() + id.len());
+        if self.pin.as_ref().is_some_and(|p| p.len() > u8::MAX as usize) {
+            return Err(ProtoError::FieldTooLong);
+        }
+        let mut out = Vec::with_capacity(6 + name.len() + id.len());
         out.push(VERSION);
         out.push(self.role as u8);
         out.push(self.mode as u8);
@@ -311,6 +336,10 @@ impl Hello {
         out.extend_from_slice(name);
         out.push(id.len() as u8);
         out.extend_from_slice(id);
+        if let Some(pin) = &self.pin {
+            out.push(pin.len() as u8);
+            out.extend_from_slice(pin.as_bytes());
+        }
         Ok(out)
     }
 
@@ -338,7 +367,22 @@ impl Hello {
         let device_id = std::str::from_utf8(&buf[name_end + 1..id_end])
             .map_err(|_| ProtoError::InvalidUtf8)?
             .to_owned();
-        Ok(Self { role, mode, device_name, device_id })
+        // 配对码是可选尾部字段：旧版客户端不带它，按未填写处理
+        let pin = if buf.len() > id_end {
+            let pin_len = buf[id_end] as usize;
+            let pin_end = id_end + 1 + pin_len;
+            if buf.len() < pin_end {
+                return Err(ProtoError::Truncated { have: buf.len(), need: pin_end });
+            }
+            Some(
+                std::str::from_utf8(&buf[id_end + 1..pin_end])
+                    .map_err(|_| ProtoError::InvalidUtf8)?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        Ok(Self { role, mode, device_name, device_id, pin })
     }
 }
 

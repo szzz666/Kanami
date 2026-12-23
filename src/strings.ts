@@ -77,6 +77,20 @@ export const S = {
   trustedRevoke: "撤销",
   trustedHint: "撤销后该设备需要重新申请接入",
 
+  // PIN 配对加密
+  pairingTitle: "PIN 配对加密",
+  pairingHint:
+    "开启后，播放端连接本机时必须输入下面的 4 位配对码，音频负载会加密传输。更改配对码后已连接的播放端需要重新连接。",
+  pairingOn: "已开启",
+  pairingOff: "已关闭",
+  pairingPinLabel: "配对码",
+  pairingRotate: "换一个",
+  pairingEnable: "开启 PIN 配对加密",
+  pairingReceivePinLabel: "配对码",
+  pairingReceivePinPlaceholder: "4 位配对码",
+  pairingReceivePinHint: "对方开启了 PIN 配对时填写",
+  pairingEncrypted: "加密",
+
   // 统计
   statsLatency: "延迟",
   statsBuffer: "缓冲",

@@ -36,5 +36,9 @@ export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="armv7a-linux-androideabi26-c
 export CARGO_TARGET_I686_LINUX_ANDROID_LINKER="i686-linux-android26-clang"
 export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="x86_64-linux-android26-clang"
 
+# 注意：Tauri CLI 会覆盖上面的 CARGO_TARGET_*_LINKER（它按 tauri.conf.json
+# 里的 bundle.android.minSdkVersion 选 API 级别）。所以 minSdkVersion 必须
+# 是 26 —— 那是解决 -laaudio 找不到的真正开关。
+
 # 模拟器通过 127.0.0.1:5555 接入
 export ADB_DEVICE="${ADB_DEVICE:-127.0.0.1:5555}"

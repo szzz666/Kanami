@@ -34,7 +34,7 @@ fn 低延迟档的缓冲水位永不增长() {
         }
         assert_eq!(buf.target_latency_ms(), initial, "低延迟档的水位被改动了");
     }
-    assert_eq!(initial, 20);
+    assert_eq!(initial, 40);
 }
 
 #[test]
@@ -88,22 +88,23 @@ fn 水位不足时不吐帧() {
 #[test]
 fn 乱序到达仍按序输出() {
     let mut buf = JitterBuffer::new(QualityMode::LowLatency.params());
-    let mut frames = vec![frame(1), frame(2), frame(3)];
+    let mut frames = vec![frame(1), frame(2), frame(3), frame(4)];
     frames.reverse();
 
     for f in frames {
         buf.push(f);
     }
 
-    // 低延迟档目标水位 2 帧：吐出 1、2 之后只剩 1 帧，水位不足必须停下等后续包，
-    // 而不是把最后一帧提前播掉——这就是抖动缓冲存在的意义。
+    // 预滚攒够目标水位后进入播放；播放中只要还有帧就按序吐出，
+    // 不能因为水位刚好降到目标以下就把已经到手的帧扣住——
+    // 低延迟档每 20ms 要消费 2 帧 10ms 帧，扣住会直接导致半速/断续。
     let out: Vec<u32> = std::iter::from_fn(|| buf.pop()).map(|f| f.seq).collect();
-    assert_eq!(out, vec![1, 2]);
+    assert_eq!(out, vec![1, 2, 3, 4]);
 
     // 再补一帧，剩余的按序吐出
-    buf.push(frame(4));
+    buf.push(frame(5));
     let rest: Vec<u32> = std::iter::from_fn(|| buf.pop()).map(|f| f.seq).collect();
-    assert_eq!(rest, vec![3]);
+    assert_eq!(rest, vec![5]);
 }
 
 #[test]
@@ -117,8 +118,11 @@ fn 重复包被丢弃且计数() {
 #[test]
 fn 晚到的包被丢弃且计数() {
     let mut buf = JitterBuffer::new(QualityMode::LowLatency.params());
-    buf.push(frame(5));
-    buf.push(frame(6));
+    let need =
+        QualityMode::LowLatency.params().jitter_min_ms / QualityMode::LowLatency.params().frame_ms;
+    for seq in 5..5 + need {
+        buf.push(frame(seq));
+    }
     while buf.pop().is_some() {}
 
     // 序号 5 已经播过，再来一次属于晚到
@@ -136,11 +140,11 @@ fn 序号回绕不出错() {
 
     // 序号跨过 u32 上界后必须继续单调输出，不能把 0、1 当成「更早」的旧包丢掉
     let out: Vec<u32> = std::iter::from_fn(|| buf.pop()).map(|f| f.seq).collect();
-    assert_eq!(out, vec![u32::MAX - 1, u32::MAX, 0], "回绕处的帧被误判为晚到");
+    assert_eq!(out, vec![u32::MAX - 1, u32::MAX, 0, 1], "回绕处的帧被误判为晚到");
 
     buf.push(frame(2));
     let rest: Vec<u32> = std::iter::from_fn(|| buf.pop()).map(|f| f.seq).collect();
-    assert_eq!(rest, vec![1]);
+    assert_eq!(rest, vec![2]);
 }
 
 // ---------- 混音 ----------

@@ -25,9 +25,11 @@ impl OffsetSample {
     /// - t3：对端发出应答的时刻（对端时钟）
     /// - t4：本机收到应答的时刻
     ///
-    /// 假设去程与回程耗时相同，则 offset = ((t2 - t1) + (t3 - t4)) / 2。
+    /// 假设去程与回程耗时相同，则 offset = ((t1 - t2) + (t4 - t3)) / 2。
+    /// 注意方向：t1/t4 是本机时钟，t2/t3 是对端时钟，
+    /// 所以算出来的是「本机 - 对端」，`remote + offset` 才回到本机时间轴。
     pub fn from_ping_pong(t1: i64, t2: i64, t3: i64, t4: i64) -> Self {
-        let offset = ((t2 - t1) + (t3 - t4)) / 2;
+        let offset = ((t1 - t2) + (t4 - t3)) / 2;
         let rtt = (t4 - t1) - (t3 - t2);
         Self { offset_ms: offset, rtt_ms: rtt.max(0) as u32 }
     }
@@ -99,7 +101,7 @@ mod tests {
         let t3 = 1105;
         let t4 = 110; // 本机收到
         let s = OffsetSample::from_ping_pong(t1, t2, t3, t4);
-        assert_eq!(s.offset_ms, 1000, "偏移应当等于两端时钟差");
+        assert_eq!(s.offset_ms, -1000, "本机 - 对端 = -1000");
         assert_eq!(s.rtt_ms, 10);
     }
 
@@ -108,7 +110,7 @@ mod tests {
         let mut sync = ClockSync::new();
         sync.add(OffsetSample::from_ping_pong(100, 1105, 1105, 110));
         assert!(sync.is_synced());
-        assert_eq!(sync.to_local(2000), Some(3000), "对端时间 + 偏移 = 本机时间");
+        assert_eq!(sync.to_local(2000), Some(1000), "对端时间 + 偏移 = 本机时间");
     }
 
     #[test]
@@ -116,9 +118,9 @@ mod tests {
         let mut sync = ClockSync::new();
         sync.add(OffsetSample::from_ping_pong(100, 1105, 1105, 110));
 
-        // 对端在它自己的 5000ms 采集，本机现在是 6100ms
-        // 换算：5000 + 1000 = 6000，延迟 = 6100 - 6000 = 100ms
-        assert_eq!(sync.latency_ms(6100, 5000), Some(100));
+        // 对端在它自己的 4000ms 采集，换算到本机：4000 - 1000 = 3000
+        // 本机现在是 3100ms，延迟 = 3100 - 3000 = 100ms
+        assert_eq!(sync.latency_ms(3100, 4000), Some(100));
     }
 
     #[test]
@@ -130,7 +132,7 @@ mod tests {
         sync.add(OffsetSample::from_ping_pong(100, 2100, 2100, 104));
 
         assert_eq!(sync.rtt_ms(), Some(4), "应当选往返最短的那次");
-        assert_eq!(sync.offset_ms(), Some(1998));
+        assert_eq!(sync.offset_ms(), Some(-1998));
     }
 
     #[test]

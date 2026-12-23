@@ -172,8 +172,8 @@ fn main() {
             println!("  ✗ 混音峰值 {} 超出 [-1, 1]", report.peak_sample);
             all_ok = false;
         }
-        // 低延迟档的缓冲必须守在 20ms
-        if mode == QualityMode::LowLatency && report.final_latency_ms > 20 {
+        // 低延迟档的缓冲必须守在 40ms
+        if mode == QualityMode::LowLatency && report.final_latency_ms > 40 {
             println!("  ✗ 低延迟档缓冲涨到了 {}ms", report.final_latency_ms);
             all_ok = false;
         }

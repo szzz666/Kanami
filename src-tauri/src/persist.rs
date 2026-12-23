@@ -14,10 +14,40 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use kanami_net::crypto::generate_pin;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 const FILE_NAME: &str = "trusted.json";
 const SESSION_FILE: &str = "session.json";
+const PAIRING_FILE: &str = "pairing.json";
+
+/// PIN 配对与音频加密配置。
+///
+/// 默认关闭（明文），开启后所有播放端都必须用这个 PIN 才能接入并解密音频。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PairingConfig {
+    pub enabled: bool,
+    pub pin: String,
+    /// 双方派生密钥用的盐。随 PIN 一起轮换。
+    pub salt: [u8; 16],
+}
+
+impl PairingConfig {
+    /// 生成一套全新的 PIN 与盐。
+    pub fn generate() -> Self {
+        let raw = uuid::Uuid::new_v4();
+        let bytes = raw.as_bytes();
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(bytes);
+        let seed = u64::from_le_bytes(bytes[..8].try_into().expect("uuid 至少 8 字节"));
+        Self { enabled: false, pin: generate_pin(seed), salt }
+    }
+
+    pub fn valid_pin(pin: &str) -> bool {
+        pin.len() == 4 && pin.bytes().all(|b| b.is_ascii_digit())
+    }
+}
 
 /// 持久化文件路径。拿不到就返回 None，调用方静默跳过。
 fn path(app: &AppHandle) -> Option<PathBuf> {
@@ -29,6 +59,49 @@ fn path(app: &AppHandle) -> Option<PathBuf> {
 fn session_path(app: &AppHandle) -> Option<PathBuf> {
     let dir = app.path().app_data_dir().ok()?;
     Some(dir.join(SESSION_FILE))
+}
+
+fn pairing_path(app: &AppHandle) -> Option<PathBuf> {
+    let dir = app.path().app_data_dir().ok()?;
+    Some(dir.join(PAIRING_FILE))
+}
+
+/// 读回配对配置。文件不存在或损坏时生成一套新的并落盘。
+pub fn load_pairing(app: &AppHandle) -> PairingConfig {
+    if let Some(p) = pairing_path(app) {
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            match serde_json::from_str::<PairingConfig>(&text) {
+                Ok(cfg) if PairingConfig::valid_pin(&cfg.pin) => return cfg,
+                Ok(_) => log::warn!("配对配置里的 PIN 非法，重新生成"),
+                Err(e) => log::warn!("配对配置解析失败，重新生成：{e}"),
+            }
+        }
+    }
+    let cfg = PairingConfig::generate();
+    save_pairing(app, &cfg);
+    cfg
+}
+
+/// 写入配对配置。失败只记日志。
+pub fn save_pairing(app: &AppHandle, cfg: &PairingConfig) {
+    let Some(p) = pairing_path(app) else {
+        log::warn!("拿不到数据目录，配对配置未保存");
+        return;
+    };
+    if let Some(dir) = p.parent() {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            log::warn!("创建数据目录失败：{e}");
+            return;
+        }
+    }
+    match serde_json::to_string_pretty(cfg) {
+        Ok(text) => {
+            if let Err(e) = std::fs::write(&p, text) {
+                log::warn!("保存配对配置失败：{e}");
+            }
+        }
+        Err(e) => log::warn!("序列化配对配置失败：{e}"),
+    }
 }
 
 /// 上次退出时是否正在发送，以及用的哪个音源。
@@ -287,5 +360,34 @@ mod revoke_tests {
         let text = serde_json::to_string(&list).unwrap();
         assert!(!text.contains("dev-a"), "落盘内容不能包含被撤销的设备");
         assert!(text.contains("dev-b"));
+    }
+}
+
+#[cfg(test)]
+mod pairing_tests {
+    use super::*;
+
+    #[test]
+    fn 生成的_pin_与盐合法() {
+        let cfg = PairingConfig::generate();
+        assert!(PairingConfig::valid_pin(&cfg.pin));
+        assert_ne!(cfg.salt, [0u8; 16]);
+        assert!(!cfg.enabled, "默认必须是明文，不能悄悄打开加密");
+    }
+
+    #[test]
+    fn 配对配置序列化往返一致() {
+        let cfg = PairingConfig { enabled: true, pin: "2468".into(), salt: [9u8; 16] };
+        let text = serde_json::to_string(&cfg).unwrap();
+        let back: PairingConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn 非法_pin_被拒绝() {
+        assert!(!PairingConfig::valid_pin("123"));
+        assert!(!PairingConfig::valid_pin("12345"));
+        assert!(!PairingConfig::valid_pin("12a4"));
+        assert!(PairingConfig::valid_pin("0000"));
     }
 }

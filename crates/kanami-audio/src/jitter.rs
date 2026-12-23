@@ -4,7 +4,7 @@
 //!
 //! 这里的核心取舍来自需求共识：
 //!
-//! - **低延迟模式固定缓冲，不增长。** 宁可丢音也要守住 20ms 的延迟承诺，
+//! - **低延迟模式固定缓冲，不增长。** 宁可丢音也要守住 40ms 的延迟承诺，
 //!   所以该模式下上限等于下限，自适应逻辑直接失效。
 //! - **标准/高音质模式在两个水位之间自适应。** 网络抖动变大时抬高水位保连续，
 //!   平稳后再慢慢降回来，避免延迟只涨不跌。
@@ -147,9 +147,36 @@ impl JitterBuffer {
             self.note_starvation();
             return None;
         }
-        if (self.pending.len() as u32) < self.target_frames {
+        // 预滚阶段要等水位攒够目标值再开始；一旦开始播放，只要缓冲里还有帧就继续出。
+        //
+        // 之前这里每取一帧都重新检查水位：低延迟档目标 2 帧时、帧长 10ms，
+        // 主循环 20ms 一轮需要取 2 帧，但取完第 1 帧后水位只剩 1 帧，
+        // 第 2 帧就被判「水位不足」而补静音——结果播放速度只有一半，
+        // 听感是持续拖慢/断续。水位目标是预滚和自适应参考，不是每帧的闸门。
+        if !self.playing && (self.pending.len() as u32) < self.target_frames {
             self.note_starvation();
             return None;
+        }
+
+        // 播放中如果积压超过高水位，丢掉最旧的帧，把延迟拉回目标附近。
+        //
+        // 之前只有「水位不足」的判断，没有上限：一次卡顿/模式切换让缓冲
+        // 多攒了几帧后，只要收发速率重新相等，这些积压会永远留在缓冲里，
+        // 表现为低延迟档延迟从 26ms 变成 169ms 并且再也不降。
+        // 多留 2 帧给突发抖动，超过就果断丢旧帧——迟到的音频没有价值。
+        if self.playing {
+            // 自适应档多留 2 帧；固定的低延迟档只多留 1 帧，
+            // 保证总延迟（水位 + 网络）仍落在 60ms 预算内。
+            let margin = if self.is_adaptive() { 2 } else { 1 };
+            let high_water = self.target_frames.saturating_add(margin);
+            while self.pending.len() as u32 > high_water {
+                let Some(oldest) = self.oldest_pending() else { break };
+                self.pending.remove(&oldest);
+                self.stats.late += 1;
+                if oldest == self.next_seq {
+                    self.next_seq = self.next_seq.wrapping_add(1);
+                }
+            }
         }
 
         match self.pending.remove(&self.next_seq) {
@@ -210,6 +237,27 @@ impl JitterBuffer {
     fn seq_before(a: u32, b: u32) -> bool {
         a.wrapping_sub(b) > u32::MAX / 2
     }
+
+    /// 找当前缓冲里逻辑上最旧（离 next_seq 最近、且在它之后）的序号。
+    ///
+    /// 不能直接用 BTreeMap 的最小键：序号跨过 u32 上界时，
+    /// 0、1 的数值比 4294967295 小，但逻辑上更新。
+    fn oldest_pending(&self) -> Option<u32> {
+        let mut oldest: Option<u32> = None;
+        for &seq in self.pending.keys() {
+            oldest = Some(match oldest {
+                None => seq,
+                Some(current) => {
+                    if Self::seq_before(seq, current) {
+                        seq
+                    } else {
+                        current
+                    }
+                }
+            });
+        }
+        oldest
+    }
 }
 
 #[cfg(test)]
@@ -220,7 +268,7 @@ mod underrun_tests {
     /// 欠载必须被计数。
     ///
     /// 这条锁住「听感断续但界面上看不到原因」的缺陷：
-    /// 低延迟档缓冲固定 20ms，网络一抖就欠载，
+    /// 低延迟档缓冲固定，网络一抖就欠载，
     /// 用户听到断音却无从判断是设备坏了还是网络问题。
     #[test]
     fn 播放开始后的缓冲不足才计欠载() {
@@ -239,6 +287,8 @@ mod underrun_tests {
             buf.push(Frame { seq, timestamp_ms: seq * params.frame_ms, payload: vec![1] });
         }
         assert!(buf.pop().is_some(), "水位够了应当能出帧");
+        // 播放中剩下的帧要正常吐出，不能因为水位降到目标以下就扣住
+        while buf.pop().is_some() {}
 
         // 现在缓冲空了，再取就是真欠载
         let before = buf.stats().underruns;
@@ -274,5 +324,33 @@ mod underrun_tests {
         let before = buf.stats().underruns;
         assert!(buf.pop().is_some(), "水位够了应当能出帧");
         assert_eq!(buf.stats().underruns, before, "出帧成功不该增加欠载");
+    }
+
+    /// 播放中积压超过高水位时必须丢旧帧，否则延迟会永久抬高。
+    #[test]
+    fn 积压超过高水位时丢弃旧帧() {
+        let params = QualityMode::LowLatency.params();
+        let mut buf = JitterBuffer::new(params);
+        // 预滚：低延迟档目标帧数
+        let need = params.jitter_min_ms / params.frame_ms;
+        for seq in 0..need {
+            buf.push(Frame { seq, timestamp_ms: seq * 10, payload: vec![1] });
+        }
+        assert!(buf.pop().is_some(), "预滚完成后应开始播放");
+
+        // 模拟一次卡顿/模式切换后的积压：一口气灌入 30 帧
+        for seq in need..need + 30 {
+            buf.push(Frame { seq, timestamp_ms: seq * 10, payload: vec![1] });
+        }
+        let high_water = params.jitter_min_ms / params.frame_ms + 1;
+        // 下一帧应当接近最新（丢掉旧帧），而不是从头慢慢播
+        let next = buf.pop().expect("积压后仍应能出帧");
+        assert!(
+            buf.stats().depth_frames <= high_water,
+            "积压后仍剩 {} 帧，超过高水位 {high_water}，延迟会越攒越大",
+            buf.stats().depth_frames
+        );
+        assert!(next.seq >= 28, "仍从旧帧 {} 开始播，延迟没有降下来", next.seq);
+        assert!(buf.stats().late > 0, "被丢弃的旧帧应当计入晚到");
     }
 }

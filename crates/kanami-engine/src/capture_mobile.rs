@@ -99,6 +99,25 @@ impl CaptureBackend for MobileCaptureBackend {
             return start_system_audio(source, on_samples, stats, stop);
         }
 
+        // 麦克风是运行时权限：新装应用还没授予时，先弹系统授权框，
+        // 等用户点允许（最多 10 秒）再启动采集。不接这一步的话，
+        // cpal 打不开输入流，界面上只会看到「正在发送」但 0 帧。
+        #[cfg(target_os = "android")]
+        {
+            if !crate::system_audio_bridge::has_microphone_permission() {
+                crate::system_audio_bridge::request_microphone_permission();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !crate::system_audio_bridge::has_microphone_permission()
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+                if !crate::system_audio_bridge::has_microphone_permission() {
+                    anyhow::bail!("需要麦克风权限：请在系统弹窗中允许后，再次点「开始发送」");
+                }
+            }
+        }
+
         // cpal 的 Stream 是 !Send，必须活在创建它的线程里。
         // 这里开一个专用线程持有它，stop 置位时线程退出、Stream 随之 drop。
         let ready = Arc::new(AtomicBool::new(false));

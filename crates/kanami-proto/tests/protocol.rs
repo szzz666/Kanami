@@ -108,6 +108,7 @@ fn 握手消息往返保持一致() {
         mode: QualityMode::LowLatency,
         device_name: "MacBook Pro".into(),
         device_id: "a1b2c3d4".into(),
+        pin: None,
     };
     let bytes = hello.encode().expect("应能编码");
     assert_eq!(Hello::decode(&bytes).expect("应能解码"), hello);
@@ -120,6 +121,7 @@ fn 握手支持中文设备名() {
         mode: QualityMode::HighQuality,
         device_name: "客厅的音箱".into(),
         device_id: "dev-01".into(),
+        pin: Some("2468".into()),
     };
     let bytes = hello.encode().expect("应能编码");
     assert_eq!(Hello::decode(&bytes).expect("应能解码"), hello);
@@ -132,6 +134,7 @@ fn 握手拒绝被截断的消息() {
         mode: QualityMode::Standard,
         device_name: "Master".into(),
         device_id: "id".into(),
+        pin: None,
     };
     let bytes = hello.encode().expect("应能编码");
     for cut in 0..bytes.len() {
@@ -143,23 +146,60 @@ fn 握手拒绝被截断的消息() {
 }
 
 #[test]
+fn 握手拒绝被截断的配对码() {
+    let hello = Hello {
+        role: Role::Source,
+        mode: QualityMode::Standard,
+        device_name: "Master".into(),
+        device_id: "id".into(),
+        pin: Some("1357".into()),
+    };
+    let bytes = hello.encode().expect("应能编码");
+    let full = bytes.len();
+    for cut in (full - 4)..full {
+        assert!(Hello::decode(&bytes[..cut]).is_err(), "配对码被截断到 {cut} 字节时应当报错");
+    }
+}
+
+#[test]
+fn 旧版握手不带配对码仍可解析() {
+    let hello = Hello {
+        role: Role::Player,
+        mode: QualityMode::Standard,
+        device_name: "Old".into(),
+        device_id: "old-1".into(),
+        pin: None,
+    };
+    let bytes = hello.encode().expect("应能编码");
+    let decoded = Hello::decode(&bytes).expect("应能解码");
+    assert_eq!(decoded, hello);
+    assert!(decoded.pin.is_none());
+}
+
+#[test]
 fn 三种模式的参数符合已定共识() {
     let standard = QualityMode::Standard.params();
-    assert_eq!((standard.frame_ms, standard.bitrate_bps), (20, 96_000));
+    assert_eq!((standard.frame_ms, standard.bitrate_bps), (20, 384_000));
     assert!(standard.adaptive_jitter());
     assert!(standard.fec);
+    assert_eq!(standard.streams, 1);
+    assert!(standard.jitter_max_ms <= 500, "标准档端到端上限 500ms，缓冲上限不能超");
 
     let low = QualityMode::LowLatency.params();
     assert_eq!((low.frame_ms, low.bitrate_bps), (10, 128_000));
     // 低延迟档缓冲固定，不随网络增长——这是对用户的承诺
-    assert_eq!(low.jitter_min_ms, 20);
-    assert_eq!(low.jitter_max_ms, 20);
+    assert_eq!(low.jitter_min_ms, 40);
+    assert_eq!(low.jitter_max_ms, 40);
     assert!(!low.adaptive_jitter());
     assert!(!low.fec);
+    assert!(low.jitter_max_ms <= 60, "低延迟档端到端上限 60ms，缓冲上限不能超");
 
     let high = QualityMode::HighQuality.params();
-    assert_eq!((high.frame_ms, high.bitrate_bps), (20, 256_000));
-    assert!(high.vbr);
+    assert_eq!((high.frame_ms, high.bitrate_bps), (10, 768_000));
+    assert!((560_000..=990_000).contains(&high.bitrate_bps), "高音质码率应在 560–990kbps");
+    assert_eq!(high.streams, 2, "单流 Opus 最高约 510kbps，高音质必须拆左右两路");
+    assert!(high.jitter_min_ms >= 100, "高音质延迟下限为 100ms");
+    assert!(high.jitter_max_ms <= 1000, "高音质延迟上限为 1000ms");
     assert!(high.adaptive_jitter());
     assert_eq!(high.complexity, 10);
 }
@@ -168,7 +208,28 @@ fn 三种模式的参数符合已定共识() {
 fn 每帧采样点数与帧长一致() {
     assert_eq!(QualityMode::Standard.params().samples_per_frame(), 960);
     assert_eq!(QualityMode::LowLatency.params().samples_per_frame(), 480);
-    assert_eq!(QualityMode::HighQuality.params().samples_per_frame(), 960);
+    assert_eq!(QualityMode::HighQuality.params().samples_per_frame(), 480);
+}
+
+#[test]
+fn 三档码率与延迟满足需求表() {
+    // 需求：高音质 560–990kbps、100–1000ms；标准 300–560kbps、≤500ms；
+    // 低延迟音质妥协、≤60ms。端到端延迟 = 抖动缓冲 + 固定处理开销，
+    // 这里给固定开销留出余量，锁定缓冲上限不会吃掉预算。
+    let standard = QualityMode::Standard.params();
+    assert!((300_000..=560_000).contains(&standard.bitrate_bps));
+    assert!(standard.jitter_max_ms <= 400, "标准档要给采集/编码/输出留出余量");
+
+    let low = QualityMode::LowLatency.params();
+    assert!(low.bitrate_bps < 300_000, "低延迟档允许音质妥协");
+    assert_eq!(low.jitter_max_ms, 40);
+
+    let high = QualityMode::HighQuality.params();
+    assert!((560_000..=990_000).contains(&high.bitrate_bps));
+    assert!(
+        high.jitter_min_ms >= 100 && high.jitter_max_ms <= 900,
+        "高音质缓冲 100–900ms，端到端才能留在 100–1000ms"
+    );
 }
 
 #[test]

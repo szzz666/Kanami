@@ -12,8 +12,9 @@ use kanami_audio::mixer::MAX_SOURCES;
 use kanami_engine::engine::{IncomingSource, Outgoing};
 use kanami_engine::platform;
 use kanami_net::audio_socket::AudioSocket;
+use kanami_net::crypto::{derive_key, SecureChannel};
 use kanami_net::discovery::{DiscoveredVia, PeerDevice};
-use kanami_net::signaling::{self, Accept};
+use kanami_net::signaling::{self, decode_pong, encode_ping, Accept, Signal, SignalKind};
 use kanami_proto::{Hello, QualityMode, Role};
 use serde::Serialize;
 use tauri::State;
@@ -29,6 +30,86 @@ pub struct PlatformInfo {
     pub background_playback: bool,
     pub notes: Vec<String>,
     pub version: String,
+}
+
+/// 本机 PIN 配对信息。
+#[derive(Debug, Serialize)]
+pub struct PairingInfo {
+    pub enabled: bool,
+    pub pin: String,
+}
+
+fn pairing_info(state: &AppState) -> PairingInfo {
+    let cfg = state.pairing.lock();
+    PairingInfo { enabled: cfg.enabled, pin: cfg.pin.clone() }
+}
+
+/// 把当前配对配置应用到发送侧加密状态。
+///
+/// 发送中切换 PIN 会立即换密钥：已经连着的播放端会解不开，需要重新连接。
+fn apply_pairing_to_outgoing(state: &AppState) {
+    let cfg = state.pairing.lock().clone();
+    if let Some(out) = state.engine.outgoing.lock().as_mut() {
+        if cfg.enabled {
+            match derive_key(&cfg.pin, &cfg.salt) {
+                Ok(key) => out.enable_encryption(SecureChannel::new(key)),
+                Err(e) => log::error!("派生加密密钥失败：{e}"),
+            }
+        } else {
+            out.disable_encryption();
+        }
+    }
+}
+
+#[tauri::command]
+pub fn get_pairing_info(state: State<'_, AppState>) -> PairingInfo {
+    pairing_info(&state)
+}
+
+/// 开启/关闭 PIN 配对加密，可选同时设置新的 PIN。
+#[tauri::command]
+pub fn set_pairing(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+    pin: Option<String>,
+) -> Result<PairingInfo, String> {
+    if let Some(p) = &pin {
+        if !crate::persist::PairingConfig::valid_pin(p) {
+            return Err("PIN 必须是 4 位数字".into());
+        }
+    }
+    {
+        let mut cfg = state.pairing.lock();
+        cfg.enabled = enabled;
+        if let Some(p) = pin {
+            cfg.pin = p;
+        }
+    }
+    let snapshot = state.pairing.lock().clone();
+    crate::persist::save_pairing(&app, &snapshot);
+    apply_pairing_to_outgoing(&state);
+    log::info!("PIN 配对加密已{}（PIN={}）", if enabled { "开启" } else { "关闭" }, snapshot.pin);
+    Ok(pairing_info(&state))
+}
+
+/// 换一个 PIN 与盐。已连接的播放端需要重新输入新 PIN。
+#[tauri::command]
+pub fn rotate_pairing_pin(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PairingInfo, String> {
+    let fresh = crate::persist::PairingConfig::generate();
+    {
+        let mut cfg = state.pairing.lock();
+        cfg.pin = fresh.pin;
+        cfg.salt = fresh.salt;
+    }
+    let snapshot = state.pairing.lock().clone();
+    crate::persist::save_pairing(&app, &snapshot);
+    apply_pairing_to_outgoing(&state);
+    log::info!("已轮换 PIN 配对码与盐");
+    Ok(pairing_info(&state))
 }
 
 #[tauri::command]
@@ -116,6 +197,8 @@ pub fn start_sending(
 
     let outgoing = Outgoing::new(socket, mode).map_err(|e| format!("编码器初始化失败：{e}"))?;
     *engine.outgoing.lock() = Some(outgoing);
+    // 如果本机开启了 PIN 配对，发送侧从一开始就用派生密钥加密负载
+    apply_pairing_to_outgoing(&state);
 
     // 启动采集
     let backend = platform::capture_backend();
@@ -174,17 +257,18 @@ pub fn set_mode(state: State<'_, AppState>, mode: String) -> Result<(), String> 
         other => return Err(format!("未知模式：{other}")),
     };
 
-    *state.mode.lock() = parsed;
-
-    // 发送端：重建编码器
-    if let Some(outgoing) = state.engine.outgoing.lock().as_mut() {
-        outgoing.set_mode(parsed).map_err(|e| format!("切换失败：{e}"))?;
-    }
-    // 接收端：重建每一路的抖动缓冲与解码器
-    //
-    // 之前这里只处理了发送端。当本机是播放端时，切模式完全没效果——
-    // 界面上三档都选了「低延迟」，混音台里还是显示「缓冲 40ms」。
-    state.engine.set_receive_mode(parsed);
+    // 本机立即切：发送端重建编码器，接收端重建抖动缓冲/解码器；
+    // 同时把模式变更通知给已连接的音源端和播放端，避免两边帧长不一致
+    // 造成持续欠载（表现是「切了模式后突然听不清/一直断续」）。
+    crate::state::change_mode(
+        state.engine.as_ref(),
+        &state.mode,
+        &state.player_writers,
+        &state.source_writers,
+        None,
+        None,
+        parsed,
+    )?;
     log::info!("模式切换为 {}", parsed.name());
     Ok(())
 }
@@ -289,11 +373,24 @@ pub fn remove_peer(state: State<'_, AppState>, device_id: String) -> bool {
 
 /// 播放端：连接一台音源设备并开始接收。
 #[tauri::command]
-pub fn connect_to_peer(state: State<'_, AppState>, device_id: String) -> Result<(), String> {
+pub fn connect_to_peer(
+    state: State<'_, AppState>,
+    device_id: String,
+    pin: Option<String>,
+) -> Result<(), String> {
     // 命令入口就打日志：如果连这行都看不到，说明前端根本没调到这里，
     // 排查方向就完全不同了。这一行是区分「UI 事件没触发」与
     // 「后端逻辑失败」的分水岭。
-    log::info!("收到连接请求：device_id={device_id}");
+    let pin = pin.and_then(|p| {
+        let trimmed = p.trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    });
+    if let Some(p) = &pin {
+        if !crate::persist::PairingConfig::valid_pin(p) {
+            return Err("PIN 必须是 4 位数字".into());
+        }
+    }
+    log::info!("收到连接请求：device_id={device_id}（携带 PIN={}）", pin.is_some());
 
     // 幂等：已经在收这台设备就不重复连。
     //
@@ -341,11 +438,27 @@ pub fn connect_to_peer(state: State<'_, AppState>, device_id: String) -> Result<
         mode,
         device_name: state.self_name.clone(),
         device_id: state.self_id.clone(),
+        pin: pin.clone(),
     };
 
-    let accept: Accept =
-        signaling::join_source(signal_addr, &hello, std::time::Duration::from_secs(5))
+    let joined =
+        signaling::join_source_stream(signal_addr, &hello, std::time::Duration::from_secs(5))
             .map_err(|e| format!("连接失败：{e}"))?;
+    let accept: Accept = joined.accept;
+    let signal_stream = joined.stream;
+    // 音源端可能降级：以应答里的实际档位为准，别让界面继续显示请求档位。
+    {
+        let mut current = state.mode.lock();
+        if *current != accept.mode {
+            log::info!("音源端实际采用 {} 档（本机请求 {}）", accept.mode.name(), current.name());
+            *current = accept.mode;
+        }
+    }
+    // 时钟线程要读 Pong，切模式还要往同一条流里写 Reconfigure。
+    // 读写可分开，但写操作必须共用一把锁，否则两个线程会把帧写花。
+    let signal_writer = std::sync::Arc::new(parking_lot::Mutex::new(
+        signal_stream.try_clone().map_err(|e| format!("信令连接不可写：{e}"))?,
+    ));
 
     // 建立接收通道，绑定这个流自己的 stream_id
     let socket = AudioSocket::bind(0, stream_id).map_err(|e| e.to_string())?;
@@ -364,11 +477,26 @@ pub fn connect_to_peer(state: State<'_, AppState>, device_id: String) -> Result<
         accept.device_name.clone(),
         accept.mode,
     );
+    let mut source = source;
+    // 对端开启了加密：用同一个 PIN 与应答里的盐派生密钥，解密音频负载。
+    // 没填 PIN 或格式不对时不可能通过音源端的校验，这里再做一次防御。
+    if accept.encrypted {
+        let Some(salt) = accept.salt else {
+            return Err("对端启用了加密但没有提供配对盐".into());
+        };
+        let Some(p) = pin.as_deref() else {
+            return Err("对端启用了 PIN 加密，请填写 4 位配对码后重试".into());
+        };
+        let key = derive_key(p, &salt).map_err(|e| format!("配对码无效：{e}"))?;
+        source.set_cipher(SecureChannel::new(key));
+        log::info!("已启用音频解密（PIN 配对）");
+    }
     if !state.engine.add_source(source) {
         log::error!("加入混音台失败（可能已达 {MAX_SOURCES} 路）");
         return Err("加入混音台失败".into());
     }
     state.connections.lock().insert(device_id.clone(), audio_addr);
+    state.source_writers.lock().insert(device_id.clone(), std::sync::Arc::clone(&signal_writer));
     log::info!(
         "混音台现在有 {} 路音源（stream_id={stream_id}）",
         state.engine.incoming.lock().len()
@@ -407,6 +535,88 @@ pub fn connect_to_peer(state: State<'_, AppState>, device_id: String) -> Result<
         })
         .map_err(|e| e.to_string())?;
 
+    // 时钟同步线程：在保持打开的信令连接上周期性地 Ping/Pong，
+    // 用四次时间戳估算两端时钟偏移，供端到端延迟显示使用。
+    let engine_clock = std::sync::Arc::clone(&state.engine);
+    let epoch = state.started_at;
+    let mode_cell = std::sync::Arc::clone(&state.mode);
+    let source_writers = std::sync::Arc::clone(&state.source_writers);
+    let player_writers = std::sync::Arc::clone(&state.player_writers);
+    let clock_device_id = device_id.clone();
+    std::thread::Builder::new()
+        .name(format!("kanami-clock-{stream_id}"))
+        .spawn(move || {
+            let mut stream = signal_stream;
+            let writer = signal_writer;
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(1200)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(1)));
+            loop {
+                if !engine_clock.incoming.lock().iter().any(|s| s.stream_id == stream_id) {
+                    break;
+                }
+                let t1 = epoch.elapsed().as_millis() as i64;
+                let ping = Signal::new(SignalKind::Ping, encode_ping(t1));
+                let wrote = {
+                    let mut w = writer.lock();
+                    ping.write_to(&mut w).is_ok()
+                };
+                if !wrote {
+                    break;
+                }
+                match Signal::read_from(&mut stream) {
+                    Ok(sig) if sig.kind == SignalKind::Pong => {
+                        if let Some((rt1, t2, t3)) = decode_pong(&sig.payload) {
+                            if rt1 == t1 {
+                                let t4 = epoch.elapsed().as_millis() as i64;
+                                let list = engine_clock.incoming.lock();
+                                if let Some(s) = list.iter().find(|s| s.stream_id == stream_id) {
+                                    s.update_clock(t1, t2, t3, t4);
+                                }
+                            }
+                        }
+                    }
+                    Ok(sig) if sig.kind == SignalKind::Reconfigure => {
+                        // 音源端自己切了档位：本机也要重建缓冲，否则帧长/编码
+                        // 方式对不上，表现就是突然持续断续或电流声。
+                        if let Some(mode) =
+                            sig.payload.first().and_then(|b| QualityMode::from_u8(*b))
+                        {
+                            let skip = clock_device_id.clone();
+                            match crate::state::change_mode(
+                                engine_clock.as_ref(),
+                                &mode_cell,
+                                &player_writers,
+                                &source_writers,
+                                None,
+                                Some(&skip),
+                                mode,
+                            ) {
+                                Ok(()) => log::info!("音源端要求切换为 {} 档", mode.name()),
+                                Err(e) => log::warn!("按音源端要求切换模式失败：{e}"),
+                            }
+                        } else {
+                            log::warn!("音源端发来无法识别的模式");
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut => {}
+                    Err(_) => break,
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1000));
+            }
+            // 连接结束（主动断开或音源消失）：清理写端，并尽量告诉音源端。
+            // 如果 disconnect_peer 已经先处理过，这里就不要重复发 Leave。
+            let still_registered = source_writers.lock().remove(&clock_device_id).is_some();
+            if still_registered {
+                let mut w = writer.lock();
+                let _ = Signal::new(SignalKind::Leave, b"bye".to_vec()).write_to(&mut w);
+            }
+            log::debug!("时钟同步线程退出：stream_id={stream_id}");
+        })
+        .map_err(|e| e.to_string())?;
+
     log::info!("已连接 {device_id}，stream_id={stream_id}");
 
     // Android：开前台服务，否则锁屏后音频线程会被系统冻结
@@ -433,6 +643,13 @@ pub fn disconnect_peer(state: State<'_, AppState>, device_id: String) -> bool {
     // 残留的音源就永远占了混音台一个槽位——用户重连时会发现
     // 明明断了却显示「2 路」，而且接不了新设备（到上限）。
     let had_conn = state.connections.lock().remove(&device_id).is_some();
+
+    // 通知音源端断开并丢弃写端副本。时钟线程随后检测到这一路已移除，
+    // 自己退出；写端已被移走时它就不会再重复发 Leave。
+    if let Some(writer) = state.source_writers.lock().remove(&device_id) {
+        let mut stream = writer.lock();
+        let _ = Signal::new(SignalKind::Leave, b"bye".to_vec()).write_to(&mut stream);
+    }
 
     // 按 device_id 找到对应那一路并移除，而不是盲目移除第一路
     let stream_id =

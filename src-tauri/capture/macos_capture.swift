@@ -51,7 +51,7 @@ case .authorized:
 case .notDetermined:
     info("音频录制权限：尚未决定，系统会在创建采集时弹窗")
 case .denied:
-    info("音频录制权限：已被拒绝，请到 系统设置 → 隐私与安全性 → 麦克风 中允许 Kanami")
+    info("音频录制权限：已被拒绝，请到 系统设置 → 隐私与安全性 → 屏幕录制 / 麦克风 中允许 Kanami")
 case .restricted:
     info("音频录制权限：受系统限制")
 @unknown default:
@@ -103,7 +103,7 @@ var tapId = AudioObjectID(kAudioObjectUnknown)
 let createStatus = AudioHardwareCreateProcessTap(desc, &tapId)
 guard createStatus == noErr, tapId != AudioObjectID(kAudioObjectUnknown) else {
     if createStatus == kAudioHardwareIllegalOperationError {
-        fail("没有系统音频录制权限，请在系统设置 → 隐私与安全性 中授权")
+        fail("没有系统音频录制权限，请在 系统设置 → 隐私与安全性 → 屏幕录制 中授权")
     }
     fail("创建 process tap 失败，状态码 \(createStatus)")
 }
@@ -162,8 +162,11 @@ info("准备开始采集")
 // 5. IOProc：把每块数据转成交错 f32 写 stdout
 var interleaveBuffer = [Float32]()
 
-let ioBlock: AudioDeviceIOProc = { _, _, _, _, outData, _, _ in
-    let outList = UnsafeMutableAudioBufferListPointer(outData)
+// 注意参数顺序：第 3 个是 inInputData（采集到的音频），第 5 个是 outOutputData。
+// 之前这里误用了 outOutputData——它始终为空，于是 IOProc 永远拿不到样本，
+// 界面显示「正在发送」、日志一切正常，实际一个字节都没发出去。
+let ioBlock: AudioDeviceIOProc = { _, _, inInputData, _, _, _, _ in
+    let outList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
     let frames = Int(outList[0].mDataByteSize) / MemoryLayout<Float32>.size
     if frames == 0 { return noErr }
 
@@ -200,7 +203,7 @@ let ioBlock: AudioDeviceIOProc = { _, _, _, _, outData, _, _ in
 info("创建 IOProc…")
 let watchdog = DispatchWorkItem {
     fail("采集启动超时：系统正在等待「音频录制」授权，但本进程无法显示授权窗口。\n"
-        + "请在 系统设置 → 隐私与安全性 → 麦克风 中手动允许 Kanami，或先从桌面启动一次 Kanami.app 完成授权。")
+        + "请在 系统设置 → 隐私与安全性 → 屏幕录制 中手动允许 Kanami，或先从桌面启动一次 Kanami.app 完成授权。")
 }
 DispatchQueue.global().asyncAfter(deadline: .now() + 3.0, execute: watchdog)
 
@@ -233,7 +236,7 @@ let startStatus = AudioDeviceStart(aggregateId, pid)
 if startStatus != noErr {
     let code = String(format: "0x%08X", startStatus)
     if startStatus == kAudioHardwareIllegalOperationError || startStatus == 0x10004003 {
-        fail("启动采集失败（\(code)）：这是缺少「系统音频录制」权限。请到 系统设置 → 隐私与安全性 → 麦克风/屏幕录制 中允许 Kanami，然后重开应用")
+        fail("启动采集失败（\(code)）：这是缺少「系统音频录制」权限。请到 系统设置 → 隐私与安全性 → 屏幕录制 中允许 Kanami，然后重开应用")
     }
     fail("启动采集失败，状态码 \(startStatus) (\(code))")
 }

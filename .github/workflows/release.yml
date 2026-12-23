@@ -1,0 +1,92 @@
+name: Release
+
+# 推 v 开头的 tag 会自动打包三端并发布 GitHub Release；
+# 也可以在 Actions 页面手动填 tag 触发。
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: 发布 / ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS (Apple Silicon)
+            os: macos-latest
+          - name: Windows x64
+            os: windows-latest
+          - name: Linux x64
+            os: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.3.4
+          run_install: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 缓存 pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/pnpm/store
+          key: pnpm-store-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: pnpm-store-${{ runner.os }}-
+
+      - name: Linux 系统依赖
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev libpulse-dev pkg-config cmake nasm libssl-dev \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev patchelf libxdo-dev rpm
+
+      - name: Windows 依赖
+        if: matrix.os == 'windows-latest'
+        run: choco install nasm -y --no-progress
+
+      - name: 安装前端依赖
+        run: pnpm install --frozen-lockfile
+
+      - name: 打包并发布 Release
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ inputs.tag || github.ref_name }}
+          releaseName: Kanami ${{ inputs.tag || github.ref_name }}
+          releaseCommitish: ${{ github.sha }}
+          releaseBody: |
+            ## Kanami ${{ inputs.tag || github.ref_name }}
+
+            自动构建产物：
+            - macOS（Apple Silicon）：`.dmg`
+            - Windows（x64）：`.msi` / `.exe`
+            - Linux（x64）：`.deb` / `.rpm` / `.AppImage`
+
+            本版本由 GitHub Actions 自动构建。
+          releaseDraft: false
+          prerelease: false
+          args: ''

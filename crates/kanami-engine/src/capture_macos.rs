@@ -166,7 +166,7 @@ impl CaptureBackend for MacCaptureBackend {
                 std::thread::sleep(std::time::Duration::from_secs(6));
                 if watchdog_stats.frames.load(Ordering::Relaxed) == 0 {
                     log::warn!(
-                        "macOS 采集 6 秒无数据：通常是缺少「音频录制」权限。请到 系统设置 → 隐私与安全性 → 麦克风 中允许 Kanami，再重开应用。"
+                        "macOS 采集 6 秒无数据：通常是缺少「屏幕录制 / 系统音频录制」权限。请到 系统设置 → 隐私与安全性 → 屏幕录制 中允许 Kanami，再重开应用。"
                     );
                 }
             });
@@ -174,6 +174,8 @@ impl CaptureBackend for MacCaptureBackend {
             // 采集助手输出 f32le 48kHz 立体声交错
             let mut raw = vec![0u8; 16 * 1024];
             let mut carry: Vec<u8> = Vec::new();
+            let mut peak_acc = 0.0f32;
+            let mut read_count = 0u64;
 
             while !stop_flag.load(Ordering::Relaxed) {
                 match stdout.read(&mut raw) {
@@ -194,6 +196,14 @@ impl CaptureBackend for MacCaptureBackend {
 
                         if !samples.is_empty() {
                             stats_thread.frames.fetch_add(1, Ordering::Relaxed);
+                            // 诊断：每约 2 秒打一次采集峰值，区分「没数据」与「有数据但全是静音」
+                            let peak = samples.iter().fold(0.0f32, |a, &s| a.max(s.abs()));
+                            peak_acc = peak_acc.max(peak);
+                            read_count += 1;
+                            if read_count % 50 == 0 {
+                                log::debug!("macOS 采集电平峰值 {peak_acc:.4}");
+                                peak_acc = 0.0;
+                            }
                             on_samples(&samples);
                         }
                     }

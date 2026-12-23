@@ -5,16 +5,20 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kanami_engine::engine::Engine;
 use kanami_net::discovery::{Broadcaster, DiscoveredVia, PeerDevice, PeerTable};
-use kanami_net::signaling::{Accept, RejectReason, Signal, SignalKind, SignalListener};
+use kanami_net::signaling::{
+    decode_ping, encode_pong, Accept, RejectReason, Signal, SignalKind, SignalListener,
+};
 use kanami_proto::{Hello, QualityMode, Role};
 use parking_lot::Mutex;
+#[cfg(target_os = "android")]
+use tauri::Manager;
 use tauri::{AppHandle, Emitter};
 
 /// 读一条信令的最大等待时间。
@@ -22,6 +26,12 @@ use tauri::{AppHandle, Emitter};
 /// 信令帧很小，正常情况下一毫秒内就到齐了。给 2 秒是留足 Wi-Fi 抖动的余量，
 /// 同时保证一个哑巴客户端最多把主循环拖住 2 秒，而不是无限期。
 const SIGNAL_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 信令连接的可写句柄表。
+///
+/// 读和写分在不同线程（时钟线程读 Pong、切模式线程写 Reconfigure），
+/// 用同一把锁串行化写操作，避免两个线程往同一条 TCP 流里交错写帧。
+pub(crate) type SignalWriters = Arc<Mutex<HashMap<String, Arc<Mutex<TcpStream>>>>>;
 
 /// 播放端等待音源端确认的请求。
 #[derive(Debug, Clone, serde::Serialize)]
@@ -68,10 +78,16 @@ pub struct AppState {
     /// 用 Arc 包着是为了能交给信令线程：处理接入请求不能占用主循环，
     /// 而线程需要 'static 的句柄。
     pub trusted: Arc<Mutex<HashSet<String>>>,
+    /// PIN 配对与音频加密配置。
+    pub pairing: Arc<Mutex<crate::persist::PairingConfig>>,
     /// 等待用户确认的接入请求。
     pub pending: Arc<Mutex<Vec<PendingRequest>>>,
-    /// 当前模式。
-    pub mode: Mutex<QualityMode>,
+    /// 当前模式。共享给信令/时钟线程，模式变化时它们也要更新本机状态。
+    pub mode: Arc<Mutex<QualityMode>>,
+    /// 本机作为音源端已接受的播放端信令写端（key 为对端 addr 字符串）。
+    pub player_writers: SignalWriters,
+    /// 本机作为播放端已连接的音源信令写端（key 为 device_id）。
+    pub source_writers: SignalWriters,
     /// 已连接的对端（播放端视角）。
     pub connections: Mutex<HashMap<String, SocketAddr>>,
     /// 下一个可用的 stream_id。
@@ -97,7 +113,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(app: &AppHandle) -> anyhow::Result<Self> {
         let peers = Arc::new(PeerTable::new());
-        let self_id = device_identity();
+        let self_id = device_identity(app);
         let self_name = hostname();
 
         // 广播器失败不能静默吞掉：这是「局域网自动发现」的唯一出口，
@@ -160,8 +176,11 @@ impl AppState {
             signal_port: AtomicU32::new(u32::from(signal_port)),
             listener: Mutex::new(listener),
             trusted: Arc::new(Mutex::new(crate::persist::load_trusted(app))),
+            pairing: Arc::new(Mutex::new(crate::persist::load_pairing(app))),
             pending: Arc::new(Mutex::new(Vec::new())),
-            mode: Mutex::new(QualityMode::Standard),
+            mode: Arc::new(Mutex::new(QualityMode::Standard)),
+            player_writers: Arc::new(Mutex::new(HashMap::new())),
+            source_writers: Arc::new(Mutex::new(HashMap::new())),
             connections: Mutex::new(HashMap::new()),
             next_stream: AtomicU32::new(1),
             manual_peers: Mutex::new(HashMap::new()),
@@ -272,9 +291,14 @@ impl AppState {
                 self_id: self.self_id.clone(),
                 self_name: self.self_name.clone(),
                 audio_port: self.audio_port.load(Ordering::Relaxed) as u16,
-                mode: *self.mode.lock(),
+                mode: Arc::clone(&self.mode),
+                engine: Arc::clone(&self.engine),
+                player_writers: Arc::clone(&self.player_writers),
+                source_writers: Arc::clone(&self.source_writers),
                 trusted: Arc::clone(&self.trusted),
+                pairing: Arc::clone(&self.pairing),
                 pending: Arc::clone(&self.pending),
+                epoch: self.started_at,
             };
 
             let spawned = std::thread::Builder::new()
@@ -289,6 +313,9 @@ impl AppState {
     /// 当前状态快照，推给前端。
     pub fn status_snapshot(&self) -> serde_json::Value {
         let engine_status = self.engine.status();
+        // 档位以用户选择为准。没有收发流时 engine.status() 只能回落到默认档，
+        // 之前会导致空载时选「高音质」下一帧又被状态轮询改回「标准」。
+        let current_mode = *self.mode.lock();
         let now_local = self.started_at.elapsed().as_millis() as i64;
 
         // 混音台的每路控制状态（音量/静音/独奏）也要回传。
@@ -383,7 +410,7 @@ impl AppState {
             "receiving": engine_status.receiving,
             "source_count": engine_status.source_count,
             "outgoing_frames": engine_status.outgoing_frames,
-            "mode": engine_status.mode.name(),
+            "mode": current_mode.name(),
             "sources": sources,
             "self_id": self.self_id,
             "self_name": self.self_name,
@@ -398,8 +425,8 @@ impl AppState {
 ///
 /// 存到应用配置目录，第一次生成后一直复用——
 /// 「首次接入需确认」的白名单靠它认设备。
-fn device_identity() -> String {
-    let dir = dirs_config_dir();
+fn device_identity(app: &AppHandle) -> String {
+    let dir = dirs_config_dir(app);
     let path = dir.join("device_id");
     if let Ok(existing) = std::fs::read_to_string(&path) {
         let trimmed = existing.trim();
@@ -413,7 +440,17 @@ fn device_identity() -> String {
     id
 }
 
-fn dirs_config_dir() -> std::path::PathBuf {
+fn dirs_config_dir(app: &AppHandle) -> std::path::PathBuf {
+    let _ = app; // 桌面端不使用 AppHandle，这里显式消费掉避免未使用警告
+                 // Android 上进程工作目录是 /，之前落到 ./kanami-data 时根本写不进去，
+                 // 每次启动都会生成新的 device_id，导致「授权一次」形同虚设、
+                 // 每次重开都要重新确认。改用 Tauri 的应用数据目录，跨重启保留。
+    #[cfg(target_os = "android")]
+    {
+        if let Ok(dir) = app.path().app_data_dir() {
+            return dir;
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         if let Some(home) = std::env::var_os("HOME") {
@@ -480,6 +517,65 @@ fn hostname() -> String {
         "Kanami 设备".into()
     }
 }
+/// 切换本机引擎的档位：发送端重建编码器，接收端重建抖动缓冲/解码器。
+///
+/// 不广播。广播由 [`change_mode`] 统一处理，避免在信号处理里
+/// 因为跳过自己/回送通知这类细节写出两套逻辑。
+pub(crate) fn switch_mode(engine: &Engine, mode: QualityMode) -> Result<(), String> {
+    if let Some(outgoing) = engine.outgoing.lock().as_mut() {
+        outgoing.set_mode(mode).map_err(|e| format!("切换失败：{e}"))?;
+    }
+    engine.set_receive_mode(mode);
+    Ok(())
+}
+
+/// 通过已保存的写端向对端发送 Reconfigure。
+///
+/// 写失败就移除该写端：对端已经断开，留着只会在下次切换时反复报错。
+pub(crate) fn broadcast_reconfigure(
+    writers: &SignalWriters,
+    mode: QualityMode,
+    skip: Option<&str>,
+) {
+    let entries: Vec<(String, Arc<Mutex<TcpStream>>)> = writers
+        .lock()
+        .iter()
+        .filter(|(key, _)| skip != Some(key.as_str()))
+        .map(|(key, writer)| (key.clone(), Arc::clone(writer)))
+        .collect();
+    let signal = Signal::new(SignalKind::Reconfigure, vec![mode as u8]);
+    for (key, writer) in entries {
+        let mut stream = writer.lock();
+        if let Err(e) = signal.write_to(&mut stream) {
+            log::warn!("通知 {key} 切换模式失败：{e}");
+            writers.lock().remove(&key);
+        }
+    }
+}
+
+/// 全局切档：本机立刻生效，并通知所有对端。
+///
+/// `skip_player` / `skip_source` 用于「消息来源」——对端主动要求切档时
+/// 不用再把同一条 Reconfigure 发回去，否则源-播放端之间会互相回声。
+pub(crate) fn change_mode(
+    engine: &Engine,
+    mode_cell: &Arc<Mutex<QualityMode>>,
+    player_writers: &SignalWriters,
+    source_writers: &SignalWriters,
+    skip_player: Option<&str>,
+    skip_source: Option<&str>,
+    mode: QualityMode,
+) -> Result<(), String> {
+    if *mode_cell.lock() == mode {
+        return Ok(());
+    }
+    switch_mode(engine, mode)?;
+    *mode_cell.lock() = mode;
+    broadcast_reconfigure(player_writers, mode, skip_player);
+    broadcast_reconfigure(source_writers, mode, skip_source);
+    Ok(())
+}
+
 /// 处理一条接入请求所需的全部状态。
 ///
 /// 单独打包是因为信令处理已经挪到独立线程：线程拿不到 &AppState
@@ -488,9 +584,15 @@ struct SignalContext {
     self_id: String,
     self_name: String,
     audio_port: u16,
-    mode: QualityMode,
+    mode: Arc<Mutex<QualityMode>>,
+    engine: Arc<Engine>,
+    player_writers: SignalWriters,
+    source_writers: SignalWriters,
     trusted: Arc<Mutex<HashSet<String>>>,
+    pairing: Arc<Mutex<crate::persist::PairingConfig>>,
     pending: Arc<Mutex<Vec<PendingRequest>>>,
+    /// 本机单调时钟起点，与音频包时间戳同源，用于 Ping/Pong 时钟同步。
+    epoch: Instant,
 }
 
 /// 在一个独立线程里读完一条信令并作出应答。
@@ -517,6 +619,29 @@ fn handle_signal(mut stream: std::net::TcpStream, addr: SocketAddr, ctx: &Signal
                 return;
             };
             log::info!("播放端请求接入：{} [{}]", hello.device_name, hello.device_id);
+
+            // PIN 配对：音源端开启后，播放端必须提供正确的 4 位配对码。
+            // 校验放在授权之前：猜错 PIN 的请求连「待确认」都不该产生。
+            let pairing = ctx.pairing.lock().clone();
+            if pairing.enabled {
+                match hello.pin.as_deref() {
+                    None => {
+                        let reason = RejectReason::PinRequired;
+                        let _ = Signal::new(SignalKind::Reject, reason.code().as_bytes().to_vec())
+                            .write_to(&mut stream);
+                        log::info!("回绝 {addr}：本机开启了 PIN 配对，对方未提供配对码");
+                        return;
+                    }
+                    Some(pin) if pin != pairing.pin => {
+                        let reason = RejectReason::BadPin;
+                        let _ = Signal::new(SignalKind::Reject, reason.code().as_bytes().to_vec())
+                            .write_to(&mut stream);
+                        log::info!("回绝 {addr}：PIN 配对码不正确");
+                        return;
+                    }
+                    Some(_) => {}
+                }
+            }
 
             // 未授权：挂起等待用户确认
             if !ctx.trusted.lock().contains(&hello.device_id) {
@@ -554,15 +679,125 @@ fn handle_signal(mut stream: std::net::TcpStream, addr: SocketAddr, ctx: &Signal
                 return;
             }
 
+            // 播放端决定档位：连上来时请求什么档，音源端就按什么档编码。
+            // 已有其他播放端时广播 Reconfigure，让它们同步重建缓冲——
+            // 否则音源切成 20ms 帧、播放端还按 10ms 解，会持续欠载。
+            let mut effective_mode = *ctx.mode.lock();
+            if hello.mode != effective_mode {
+                match change_mode(
+                    &ctx.engine,
+                    &ctx.mode,
+                    &ctx.player_writers,
+                    &ctx.source_writers,
+                    Some(&addr.to_string()),
+                    None,
+                    hello.mode,
+                ) {
+                    Ok(()) => {
+                        effective_mode = hello.mode;
+                        log::info!("按播放端要求切换为 {} 档", effective_mode.name());
+                    }
+                    Err(e) => log::warn!(
+                        "按播放端要求切换为 {} 失败（{e}），沿用 {} 档",
+                        hello.mode.name(),
+                        effective_mode.name()
+                    ),
+                }
+            }
+
             let accept = Accept {
-                mode: ctx.mode,
+                mode: effective_mode,
                 audio_port: ctx.audio_port,
                 device_name: ctx.self_name.clone(),
                 device_id: ctx.self_id.clone(),
+                encrypted: pairing.enabled,
+                salt: pairing.enabled.then_some(pairing.salt),
             };
             match Signal::new(SignalKind::Accept, accept.encode()).write_to(&mut stream) {
-                Ok(()) => log::info!("已接受 {addr}，通告音频端口 {}", ctx.audio_port),
-                Err(e) => log::warn!("应答 {addr} 失败：{e}"),
+                Ok(()) => log::info!(
+                    "已接受 {addr}，通告音频端口 {}（加密={}，模式={}）",
+                    ctx.audio_port,
+                    pairing.enabled,
+                    effective_mode.name()
+                ),
+                Err(e) => {
+                    log::warn!("应答 {addr} 失败：{e}");
+                    return;
+                }
+            }
+
+            // 保存一个可写句柄，供「音源端换模式」时广播 Reconfigure。
+            // 读仍走原始 stream，写统一通过这把 Mutex 串行化。
+            let writer = match stream.try_clone() {
+                Ok(cloned) => {
+                    let w = Arc::new(Mutex::new(cloned));
+                    ctx.player_writers.lock().insert(addr.to_string(), Arc::clone(&w));
+                    Some(w)
+                }
+                Err(e) => {
+                    log::warn!("克隆播放端信令写端失败：{e}");
+                    None
+                }
+            };
+
+            // 握手成功后保持连接，回答播放端的 Ping 以完成时钟同步。
+            // 播放端断开（EOF）或长时间没有请求就退出线程。
+            loop {
+                match Signal::read_from(&mut stream) {
+                    Ok(sig) => match sig.kind {
+                        SignalKind::Ping => {
+                            if let Some(t1) = decode_ping(&sig.payload) {
+                                let t2 = ctx.epoch.elapsed().as_millis() as i64;
+                                let t3 = ctx.epoch.elapsed().as_millis() as i64;
+                                let pong = Signal::new(SignalKind::Pong, encode_pong(t1, t2, t3));
+                                let written = match &writer {
+                                    Some(w) => pong.write_to(&mut w.lock()),
+                                    None => pong.write_to(&mut stream),
+                                };
+                                if let Err(e) = written {
+                                    log::debug!("回复 Pong 失败，结束信令连接 {addr}：{e}");
+                                    break;
+                                }
+                            }
+                        }
+                        SignalKind::Reconfigure => {
+                            let Some(mode) =
+                                sig.payload.first().and_then(|b| QualityMode::from_u8(*b))
+                            else {
+                                log::warn!("播放端 {addr} 发来无法识别的模式");
+                                continue;
+                            };
+                            match change_mode(
+                                &ctx.engine,
+                                &ctx.mode,
+                                &ctx.player_writers,
+                                &ctx.source_writers,
+                                Some(&addr.to_string()),
+                                None,
+                                mode,
+                            ) {
+                                Ok(()) => log::info!("播放端 {addr} 切换模式为 {}", mode.name()),
+                                Err(e) => log::warn!("切换模式为 {} 失败：{e}", mode.name()),
+                            }
+                        }
+                        SignalKind::Leave => {
+                            log::info!("播放端 {addr} 断开");
+                            break;
+                        }
+                        other => log::debug!("忽略信令 {other:?}"),
+                    },
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        // 播放端可能还在，只是暂时没有 Ping；继续等
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if writer.is_some() {
+                ctx.player_writers.lock().remove(&addr.to_string());
             }
         }
         SignalKind::Leave => {
@@ -574,7 +809,58 @@ fn handle_signal(mut stream: std::net::TcpStream, addr: SocketAddr, ctx: &Signal
 
 #[cfg(test)]
 mod stream_id_tests {
+    use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    use kanami_engine::engine::{IncomingSource, Outgoing};
+    use kanami_net::audio_socket::AudioSocket;
+
+    /// 切档必须同时重建发送编码器和接收缓冲。
+    ///
+    /// 只改一半时，音源端换成 20ms/10ms 帧而播放端还在按旧帧长解，
+    /// 表现就是切档后持续欠载、声音断续。
+    #[test]
+    fn 切档同时更新发送与接收() {
+        let engine = kanami_engine::engine::Engine::new();
+        let mut outgoing =
+            Outgoing::new(AudioSocket::bind(0, 1).unwrap(), QualityMode::Standard).unwrap();
+        outgoing.set_mode(QualityMode::Standard).unwrap();
+        *engine.outgoing.lock() = Some(outgoing);
+        engine.add_source(IncomingSource::new(
+            1,
+            "dev".into(),
+            "设备".into(),
+            QualityMode::Standard,
+        ));
+
+        let mode = Arc::new(Mutex::new(QualityMode::Standard));
+        let players: SignalWriters = Arc::new(Mutex::new(HashMap::new()));
+        let sources: SignalWriters = Arc::new(Mutex::new(HashMap::new()));
+        change_mode(&engine, &mode, &players, &sources, None, None, QualityMode::HighQuality)
+            .expect("切档应当成功");
+
+        assert_eq!(*mode.lock(), QualityMode::HighQuality);
+        assert_eq!(engine.outgoing.lock().as_ref().unwrap().mode, QualityMode::HighQuality);
+        let list = engine.incoming.lock();
+        assert_eq!(list[0].mode, QualityMode::HighQuality);
+        assert_eq!(
+            list[0].buffer_ms.load(Ordering::Relaxed),
+            QualityMode::HighQuality.params().jitter_min_ms
+        );
+    }
+
+    /// 同一档位重复切换是无害的空操作。
+    #[test]
+    fn 重复切同一档不报错() {
+        let engine = kanami_engine::engine::Engine::new();
+        let mode = Arc::new(Mutex::new(QualityMode::LowLatency));
+        let players: SignalWriters = Arc::new(Mutex::new(HashMap::new()));
+        let sources: SignalWriters = Arc::new(Mutex::new(HashMap::new()));
+        change_mode(&engine, &mode, &players, &sources, None, None, QualityMode::LowLatency)
+            .unwrap();
+        assert!(engine.outgoing.lock().is_none());
+        assert_eq!(*mode.lock(), QualityMode::LowLatency);
+    }
 
     /// 复刻 next_stream_id 的逻辑，验证边界。
     ///

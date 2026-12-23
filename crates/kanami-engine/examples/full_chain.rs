@@ -82,6 +82,7 @@ fn run_once(mode: QualityMode) -> Result<Report, Box<dyn std::error::Error>> {
                 mode,
                 device_name: "播放端".into(),
                 device_id: "player-001".into(),
+                pin: None,
             };
             // 第一次必然被拒
             let first = kanami_net::signaling::join_source(addr, &hello, Duration::from_secs(3));
@@ -141,6 +142,8 @@ fn run_once(mode: QualityMode) -> Result<Report, Box<dyn std::error::Error>> {
                             audio_port,
                             device_name: src_name.clone(),
                             device_id: src_id.clone(),
+                            encrypted: false,
+                            salt: None,
                         };
                         *acc.lock() = Some(accept.clone());
                         let _ =

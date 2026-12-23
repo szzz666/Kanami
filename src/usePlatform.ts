@@ -1,4 +1,4 @@
-// 判断当前是桌面还是移动，决定用哪套组件库。
+// 判断当前是桌面还是移动，决定用哪套导航外壳。
 
 import { useEffect, useState } from "react";
 

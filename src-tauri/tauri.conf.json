@@ -47,6 +47,9 @@
     "iOS": {
       "minimumSystemVersion": "14.0"
     },
+    "android": {
+      "minSdkVersion": 26
+    },
     "macOS": {
       "minimumSystemVersion": "12.3"
     }

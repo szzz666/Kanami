@@ -110,6 +110,11 @@ export interface PendingRequest {
   addr: string;
 }
 
+export interface PairingInfo {
+  enabled: boolean;
+  pin: string;
+}
+
 /// 是否是运行在 Tauri 里。浏览器里直接打开时后端不存在。
 export function inTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -137,8 +142,14 @@ export const api = {
   scanPeers: () => call<PeerDto[]>("scan_peers"),
   addPeerManual: (addr: string) => call<PeerDto>("add_peer_manual", { addr }),
   removePeer: (deviceId: string) => call<boolean>("remove_peer", { deviceId }),
-  connectToPeer: (deviceId: string) => call<void>("connect_to_peer", { deviceId }),
+  connectToPeer: (deviceId: string, pin?: string) =>
+    call<void>("connect_to_peer", { deviceId, pin: pin?.trim() || null }),
   disconnectPeer: (deviceId: string) => call<boolean>("disconnect_peer", { deviceId }),
+
+  pairingInfo: () => call<PairingInfo>("get_pairing_info"),
+  setPairing: (enabled: boolean, pin?: string) =>
+    call<PairingInfo>("set_pairing", { enabled, pin: pin?.trim() || null }),
+  rotatePairingPin: () => call<PairingInfo>("rotate_pairing_pin"),
 
   setSourceVolume: (streamId: number, gain: number) =>
     call<boolean>("set_source_volume", { streamId, gain }),

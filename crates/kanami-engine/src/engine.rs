@@ -45,6 +45,10 @@ struct OutputRing {
     data: Vec<f32>,
     read: usize,
     len: usize,
+    /// 输出重采样的相位余量（输入帧的小数部分，0 ≤ pos < 1）。
+    /// 必须跨 cpal 回调保留，否则每个回调都从相位 0 重新开始，
+    /// 在回调边界产生固定周期的相位跳变（听感是嗡嗡的杂音/音质发毛）。
+    resample_pos: f64,
 }
 
 impl SharedOutput {
@@ -54,6 +58,7 @@ impl SharedOutput {
                 data: vec![0.0; SAMPLE_RATE as usize * CHANNELS * 2],
                 read: 0,
                 len: 0,
+                resample_pos: 0.0,
             }),
             out_rate: AtomicU32::new(SAMPLE_RATE),
             out_channels: AtomicU32::new(CHANNELS as u32),
@@ -64,6 +69,7 @@ impl SharedOutput {
     pub fn set_output_format(&self, rate: u32, channels: u16) {
         self.out_rate.store(rate, Ordering::Relaxed);
         self.out_channels.store(u32::from(channels), Ordering::Relaxed);
+        self.buf.lock().resample_pos = 0.0;
     }
 
     /// 丢弃缓冲里还没播出去的音频。
@@ -77,6 +83,7 @@ impl SharedOutput {
         let mut ring = self.buf.lock();
         ring.read = 0;
         ring.len = 0;
+        ring.resample_pos = 0.0;
         for s in ring.data.iter_mut() {
             *s = 0.0;
         }
@@ -132,31 +139,40 @@ impl SharedOutput {
             return 0;
         }
 
-        // 48kHz 到设备采样率的重采样比
-        let ratio = f64::from(out_rate) / f64::from(SAMPLE_RATE);
-        let need_frames = ((want_frames as f64 / ratio).ceil() as usize).max(1);
-        let need_samples = need_frames * CHANNELS;
+        // 48kHz → 设备采样率的连续相位重采样。
+        // step = 每个输出帧消耗多少输入帧（48k→44.1k 时约 1.0884）。
+        let step = f64::from(SAMPLE_RATE) / f64::from(out_rate);
+        let pos = ring.resample_pos;
+        let last_pos = pos + (want_frames - 1) as f64 * step;
+        let max_idx = last_pos.floor() as usize;
+        // 最后一个输出帧恰好落在整数输入帧上时不需要 idx+1，
+        // 否则 48k→48k（step=1）会多要一帧，导致每次拉取都因「不够」而返回 0。
+        let need_frames = if last_pos > max_idx as f64 { max_idx + 2 } else { max_idx + 1 };
+        let consumed_f = pos + want_frames as f64 * step;
+        let consume = consumed_f.floor() as usize;
+        let required_frames = need_frames.max(consume);
+        let required_samples = required_frames * CHANNELS;
 
-        if ring.len < need_samples {
+        if ring.len < required_samples {
             return 0;
         }
 
         // 取出内部样本
         let cap = ring.data.len();
         let read_start = ring.read;
+        let need_samples = need_frames * CHANNELS;
         let mut tmp = vec![0.0f32; need_samples];
-        for (i, slot) in tmp.iter_mut().enumerate().take(need_samples.min(ring.len)) {
+        for (i, slot) in tmp.iter_mut().enumerate() {
             *slot = ring.data[(read_start + i) % cap];
         }
-        ring.read = (read_start + need_samples) % cap;
-        ring.len -= need_samples;
 
-        // 线性插值到设备采样率，并映射声道
+        // 线性插值到设备采样率，并映射声道。
+        // 每个输出帧都按连续相位 pos + i * step 取样，而不是按回调重新对齐。
         for i in 0..want_frames {
-            let src = i as f64 / ratio;
+            let src = pos + i as f64 * step;
             let idx = src as usize;
             let frac = (src - idx as f64) as f32;
-            let next = (idx + 1).min(need_frames - 1);
+            let next = if frac > 0.0 { (idx + 1).min(need_frames - 1) } else { idx };
             let l = tmp[idx * CHANNELS] * (1.0 - frac) + tmp[next * CHANNELS] * frac;
             let r = tmp[idx * CHANNELS + 1] * (1.0 - frac) + tmp[next * CHANNELS + 1] * frac;
             for c in 0..out_channels {
@@ -170,6 +186,11 @@ impl SharedOutput {
                 out[i * out_channels + c] = v;
             }
         }
+
+        let consume_samples = consume * CHANNELS;
+        ring.read = (read_start + consume_samples) % cap;
+        ring.len -= consume_samples;
+        ring.resample_pos = consumed_f - consume as f64;
         want_frames * out_channels
     }
 }
@@ -230,8 +251,8 @@ impl IncomingSource {
 
     /// 切换这一路的音质模式。
     ///
-    /// 抖动缓冲和帧长都随模式变化：低延迟档的缓冲只有 20ms，
-    /// 标准档 40–120ms，高音质档 60–200ms。切了模式不重建缓冲，
+    /// 抖动缓冲和帧长都随模式变化：低延迟档的缓冲只有 40ms，
+    /// 标准档 40–120ms，高音质档 100–900ms。切了模式不重建缓冲，
     /// 就会出现「选了低延迟但还是 40ms」——界面上的数字纹丝不动。
     ///
     /// 序号不重置：对端仍在用原来的序号连续发，重置缓冲只是
@@ -245,6 +266,7 @@ impl IncomingSource {
         self.jitter = JitterBuffer::new(params);
         self.decoder = OpusDecoder::new(params.samples_per_frame()).expect("Opus 解码器初始化失败");
         self.buffer_ms.store(params.jitter_min_ms, Ordering::Relaxed);
+        self.last_remote_ts.store(0, Ordering::Relaxed);
         log::info!("接收模式切换为 {}", mode.name());
     }
 
@@ -256,9 +278,6 @@ impl IncomingSource {
     /// 收到一包音频。
     pub fn on_packet(&mut self, seq: u32, timestamp_ms: u32, payload: Vec<u8>) {
         self.packets.fetch_add(1, Ordering::Relaxed);
-        // 记下来用于延迟测量：有了对端的采集时刻，
-        // 配合时钟偏移就能换算成本机时间轴上的延迟。
-        self.last_remote_ts.store(timestamp_ms, Ordering::Relaxed);
         self.jitter.push(Frame { seq, timestamp_ms, payload });
     }
 
@@ -282,6 +301,11 @@ impl IncomingSource {
             Some(frame) => {
                 self.jitter.adapt();
                 self.buffer_ms.store(self.jitter.target_latency_ms(), Ordering::Relaxed);
+                // 延迟要按「真正开始播放的这一帧」算。
+                // 之前记的是最新收到的包，等于只算了网络传输，
+                // 把抖动缓冲那 40–900ms 漏掉了——高音质档明明缓冲 100ms，
+                // 界面却显示 20ms，跟实际听感对不上。
+                self.last_remote_ts.store(frame.timestamp_ms, Ordering::Relaxed);
                 // 对端开了加密就先解出 Opus 负载；解不开（PIN 不对）
                 // 就补一帧静音，不让整条链路因为一帧失败而停摆
                 let payload = match &self.cipher {
@@ -310,7 +334,7 @@ impl IncomingSource {
 
     /// 累计欠载次数：该出帧了但缓冲不够，导致静音。
     ///
-    /// 这是「听感断续」的直接指标。低延迟档缓冲固定 20ms，
+    /// 这是「听感断续」的直接指标。低延迟档缓冲固定 40ms，
     /// 网络一抖就会欠载——用户听到的是断音，但界面上之前
     /// 完全看不到原因，只能怀疑设备坏了。
     pub fn underrun_count(&self) -> u64 {
@@ -368,6 +392,12 @@ impl Outgoing {
     /// 是否在加密发送。
     pub fn is_encrypted(&self) -> bool {
         self.cipher.is_some()
+    }
+
+    /// 关闭加密，回到明文发送。
+    pub fn disable_encryption(&mut self) {
+        self.cipher = None;
+        log::info!("音频负载已切回明文");
     }
 
     /// 喂入采集到的样本，凑够一帧就编一发。
@@ -526,33 +556,35 @@ impl Engine {
             return 0;
         }
 
-        let frame_samples = list[0].mode.params().samples_per_frame() * CHANNELS;
+        // 主循环每 20ms 调一次，这里必须固定产出 20ms 音频。
+        //
+        // 之前按 list[0] 的帧长只取一帧：低延迟档一帧 10ms，于是每 20ms
+        // 只推进 10ms 音频——播放速度直接减半、抖动缓冲越积越多，
+        // 听感就是拖慢、断续、听不清楚。现在不管哪档都攒满 20ms。
+        let tick_samples = (SAMPLE_RATE as usize / 50) * CHANNELS;
         let mut decoded: Vec<(u16, Vec<f32>)> = Vec::with_capacity(list.len());
 
         for source in list.iter_mut() {
-            let block = match source.next_frame() {
-                Some(samples) => {
-                    source.active.store(true, Ordering::Relaxed);
-                    let mut buf = samples;
-                    buf.resize(frame_samples, 0.0);
-                    buf
+            let mut block = Vec::with_capacity(tick_samples);
+            while block.len() < tick_samples {
+                match source.next_frame() {
+                    Some(samples) => block.extend_from_slice(&samples),
+                    None => break,
                 }
-                None => {
-                    // 这一路暂时没数据：按静音参与混音，绝不拖住其他路
-                    source.active.store(false, Ordering::Relaxed);
-                    vec![0.0f32; frame_samples]
-                }
-            };
+            }
+            // 这一路暂时没数据：按静音参与混音，绝不拖住其他路
+            source.active.store(!block.is_empty(), Ordering::Relaxed);
+            block.resize(tick_samples, 0.0);
             decoded.push((source.stream_id, block));
         }
         drop(list);
 
         let inputs: Vec<(u16, &[f32])> =
             decoded.iter().map(|(id, s)| (*id, s.as_slice())).collect();
-        let mut out = vec![0.0f32; frame_samples];
+        let mut out = vec![0.0f32; tick_samples];
         self.mixer.lock().mix(&inputs, &mut out);
         self.output.push(&out);
-        frame_samples
+        tick_samples
     }
 
     pub fn status(&self) -> EngineStatus {
@@ -645,19 +677,23 @@ pub fn tick_maintenance(engine: &Engine) {
 /// 发送线程的主循环体：从 ring 取数据喂给编码器。
 pub fn pump_capture(engine: &Engine, timestamp_ms: u32) {
     let mut chunk = vec![0.0f32; 960 * CHANNELS];
-    let mut taken = 0usize;
-    {
-        let mut ring = engine.capture_ring.lock();
-        let n = ring.pop_into(&mut chunk);
-        if n > 0 {
-            taken = n;
+    // 把 ring 里当前可用的样本**全部**取走，而不是每 tick 固定只取 20ms。
+    //
+    // 主循环是 sleep(20ms) + 工作，实际周期会略大于 20ms；如果采集比消费快，
+    // 固定取 1920 个样本会让 ring 很快堆满并开始丢最旧的样本——实测表现为
+    // 持续电流声/爆音，同时 ring 的 0.5 秒积压让延迟暴涨。
+    // 采集设备时钟与系统定时器也永远有微小漂移，按可用量取才是正确做法。
+    loop {
+        let taken = {
+            let mut ring = engine.capture_ring.lock();
+            ring.pop_into(&mut chunk)
+        };
+        if taken == 0 {
+            break;
         }
-    }
-    if taken == 0 {
-        return;
-    }
-    if let Some(outgoing) = engine.outgoing.lock().as_mut() {
-        outgoing.feed(&chunk[..taken], timestamp_ms);
+        let mut outgoing = engine.outgoing.lock();
+        let Some(out) = outgoing.as_mut() else { break };
+        out.feed(&chunk[..taken], timestamp_ms);
     }
 }
 
@@ -685,8 +721,6 @@ mod mode_switch_tests {
             ));
         }
 
-        // 标准档的最小缓冲
-        let before = QualityMode::Standard.params().jitter_min_ms;
         for s in engine.incoming.lock().iter() {
             assert_eq!(s.mode, QualityMode::Standard);
         }
@@ -694,7 +728,11 @@ mod mode_switch_tests {
         engine.set_receive_mode(QualityMode::LowLatency);
 
         let expect = QualityMode::LowLatency.params().jitter_min_ms;
-        assert_ne!(before, expect, "两档的缓冲下限本来就该不同，否则这条测试没意义");
+        assert_ne!(
+            QualityMode::Standard.params().frame_ms,
+            QualityMode::LowLatency.params().frame_ms,
+            "两档帧长本来就该不同，否则这条测试看不出缓冲是否真的重建了"
+        );
         for s in engine.incoming.lock().iter() {
             assert_eq!(s.mode, QualityMode::LowLatency, "每一路都要切到新模式");
             assert_eq!(s.buffer_ms.load(Ordering::Relaxed), expect, "缓冲水位必须立刻反映新模式");
@@ -1023,5 +1061,111 @@ mod capacity_tests {
         let list = engine.incoming.lock();
         assert_eq!(list.len(), 1, "不能变成两路");
         assert_eq!(list[0].device_id, "a", "原来的那一路不能被覆盖");
+    }
+}
+
+#[cfg(test)]
+mod playback_pipeline_tests {
+    use super::*;
+
+    /// 低延迟档一帧只有 10ms，但主循环 20ms 一轮，必须每轮产出 20ms。
+    #[test]
+    fn 低延迟档每轮混音产出20ms() {
+        let engine = Engine::new();
+        engine.add_source(IncomingSource::new(
+            1,
+            "dev".into(),
+            "设备".into(),
+            QualityMode::LowLatency,
+        ));
+        let params = QualityMode::LowLatency.params();
+        let mut enc = OpusEncoder::new(params).expect("编码器");
+        let frame_samples = params.samples_per_frame() * CHANNELS;
+        let pcm = vec![0.1f32; frame_samples];
+        for seq in 0..6u32 {
+            let bytes = enc.encode(&pcm).expect("编码");
+            engine.incoming.lock()[0].on_packet(seq, seq * 10, bytes);
+        }
+
+        let n = engine.mix_once();
+        assert_eq!(n, (SAMPLE_RATE as usize / 50) * CHANNELS, "每轮必须是 20ms 音频");
+        let mut out = vec![0.0f32; n];
+        assert_eq!(engine.output.pull(&mut out), n, "刚混好的 20ms 应当能整块拉走");
+        assert!(out.iter().any(|s| s.abs() > 0.001), "输出不能是静音");
+    }
+
+    /// 48k 输出（无需重采样）不能因为插值多要一帧而返回 0。
+    #[test]
+    fn 输出48k整块拉取成功() {
+        let shared = SharedOutput::new();
+        let frames = 960;
+        let input = vec![0.25f32; frames * CHANNELS];
+        shared.push(&input);
+        let mut out = vec![0.0f32; frames * CHANNELS];
+        assert_eq!(shared.pull(&mut out), frames * CHANNELS);
+        assert!(out.iter().all(|s| (*s - 0.25).abs() < 1e-6));
+    }
+
+    /// 44.1k 输出重采样必须保持相位连续：不能每个 cpal 回调都从相位 0 重新开始。
+    #[test]
+    fn 重采样到44k1保持440hz相位连续() {
+        let shared = SharedOutput::new();
+        shared.set_output_format(44100, 2);
+        let mut input = Vec::with_capacity(48000 * CHANNELS);
+        for i in 0..48000usize {
+            let v = (i as f64 * 440.0 * std::f64::consts::TAU / 48000.0).sin() as f32 * 0.5;
+            input.push(v);
+            input.push(v);
+        }
+        shared.push(&input);
+
+        // 故意用 220 帧（5ms）的非整除缓冲大小，暴露回调边界的相位跳变。
+        let mut all = Vec::new();
+        let mut buf = vec![0.0f32; 220 * CHANNELS];
+        loop {
+            let got = shared.pull(&mut buf);
+            if got == 0 {
+                break;
+            }
+            all.extend_from_slice(&buf[..got]);
+        }
+        let frames = all.len() / CHANNELS;
+        assert!(frames > 40_000 && frames < 45_000, "1 秒 48k 应输出约 44100 帧，实际 {frames}");
+
+        // 取中段 0.5 秒，对 440Hz 做最小二乘拟合，看残差信噪比。
+        let start = frames / 4;
+        let end = (start + 22_050).min(frames);
+        let mut ss = 0.0f64;
+        let mut cc = 0.0f64;
+        let mut sc = 0.0f64;
+        let mut ys = 0.0f64;
+        let mut yc = 0.0f64;
+        for i in start..end {
+            let t = i as f64 / 44100.0;
+            let s = (std::f64::consts::TAU * 440.0 * t).sin();
+            let c = (std::f64::consts::TAU * 440.0 * t).cos();
+            let y = f64::from(all[i * CHANNELS]);
+            ss += s * s;
+            cc += c * c;
+            sc += s * c;
+            ys += y * s;
+            yc += y * c;
+        }
+        let det = ss * cc - sc * sc;
+        let a = (ys * cc - yc * sc) / det;
+        let b = (yc * ss - ys * sc) / det;
+        let mut sig = 0.0f64;
+        let mut resid = 0.0f64;
+        for i in start..end {
+            let t = i as f64 / 44100.0;
+            let s = (std::f64::consts::TAU * 440.0 * t).sin();
+            let c = (std::f64::consts::TAU * 440.0 * t).cos();
+            let y = f64::from(all[i * CHANNELS]);
+            let fit = a * s + b * c;
+            sig += fit * fit;
+            resid += (y - fit) * (y - fit);
+        }
+        let snr = 10.0 * (sig / resid.max(1e-20)).log10();
+        assert!(snr > 55.0, "重采样后 440Hz 信噪比只有 {snr:.1}dB，相位/插值有问题");
     }
 }

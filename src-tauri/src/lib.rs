@@ -117,11 +117,22 @@ pub fn run() {
 
             // 后台维护线程：发现广播、保活、混音节拍
             let handle_bg = handle.clone();
-            std::thread::Builder::new().name("kanami-mainloop".into()).spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(20));
-                let state = handle_bg.state::<AppState>();
-                if let Err(e) = state.tick(&handle_bg) {
-                    log::error!("主循环出错：{e}");
+            std::thread::Builder::new().name("kanami-mainloop".into()).spawn(move || {
+                let period = Duration::from_millis(20);
+                let mut next = std::time::Instant::now() + period;
+                loop {
+                    let now = std::time::Instant::now();
+                    if next > now {
+                        std::thread::sleep(next - now);
+                    } else if now.duration_since(next) > Duration::from_millis(500) {
+                        // 休眠/长时间卡顿后不要补跑一串 tick，直接对齐当前时间
+                        next = now + period;
+                    }
+                    next += period;
+                    let state = handle_bg.state::<AppState>();
+                    if let Err(e) = state.tick(&handle_bg) {
+                        log::error!("主循环出错：{e}");
+                    }
                 }
             })?;
 
@@ -150,6 +161,9 @@ pub fn run() {
             commands::revoke_peer,
             commands::list_trusted,
             commands::list_pending_requests,
+            commands::get_pairing_info,
+            commands::set_pairing,
+            commands::rotate_pairing_pin,
         ])
         .run(tauri::generate_context!())
         .expect("Kanami 启动失败");

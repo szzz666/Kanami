@@ -1,7 +1,7 @@
 // 共享业务状态。
 //
-// 桌面（antd）与移动（antd-mobile）两套界面都从这里取数据，
-// 组件只负责画，不负责取——这样加一套界面不用重写业务。
+// 桌面与移动两套外壳都从这里取数据，
+// 组件只负责画，不负责取——这样换界面不用重写业务。
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -11,6 +11,7 @@ import {
   onTrayToggleSend,
   type CaptureSourceDto,
   type LocalInfo,
+  type PairingInfo,
   type PeerDto,
   type PendingRequest,
   type PlatformInfo,
@@ -48,6 +49,7 @@ export interface KanamiState {
   pending: PendingRequest[];
   /** 已授权（永久允许接入）的设备 ID。 */
   trusted: string[];
+  pairing: PairingInfo | null;
   scanning: boolean;
   busy: boolean;
   selectedSource: string;
@@ -65,6 +67,7 @@ export function useKanami() {
     local: null,
     pending: [],
     trusted: [],
+    pairing: null,
     scanning: false,
     busy: false,
     selectedSource: "",
@@ -98,11 +101,12 @@ export function useKanami() {
 
     (async () => {
       try {
-        const [platform, sources, local, status] = await Promise.all([
+        const [platform, sources, local, status, pairing] = await Promise.all([
           api.platformInfo(),
           api.captureSources(),
           api.localInfo(),
           api.status(),
+          api.pairingInfo(),
         ]);
         const defaultSource = sources.find((s) => s.is_default)?.id ?? sources[0]?.id ?? "";
         patch({
@@ -111,6 +115,7 @@ export function useKanami() {
           sources,
           local,
           status,
+          pairing,
           selectedSource: defaultSource,
           mode: status.mode,
         });
@@ -357,10 +362,10 @@ export function useKanami() {
   /// 每个会改变状态的操作之后都主动拉一次，事件只当锦上添花。
 
   const connectToPeer = useCallback(
-    async (deviceId: string) => {
+    async (deviceId: string, pin?: string) => {
       patch({ busy: true, error: null });
       try {
-        await api.connectToPeer(deviceId);
+        await api.connectToPeer(deviceId, pin);
         patch({ busy: false });
         // 连上之后立刻拉状态：混音台要马上显示出这一路
         await pullStatus();
@@ -482,6 +487,27 @@ export function useKanami() {
 
   const clearError = useCallback(() => patch({ error: null }), [patch]);
 
+  const setPairing = useCallback(
+    async (enabled: boolean, pin?: string) => {
+      try {
+        const pairing = await api.setPairing(enabled, pin);
+        patch({ pairing, error: null });
+      } catch (e) {
+        setError(e);
+      }
+    },
+    [patch, setError],
+  );
+
+  const rotatePairingPin = useCallback(async () => {
+    try {
+      const pairing = await api.rotatePairingPin();
+      patch({ pairing, error: null });
+    } catch (e) {
+      setError(e);
+    }
+  }, [patch, setError]);
+
   return {
     ...state,
     scan,
@@ -500,6 +526,8 @@ export function useKanami() {
     setSourceMuted,
     setSourceSolo,
     setSelectedSource,
+    setPairing,
+    rotatePairingPin,
     clearError,
     refreshPeers,
     pullStatus,

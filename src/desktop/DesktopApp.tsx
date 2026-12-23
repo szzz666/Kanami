@@ -1,73 +1,63 @@
 import { useState } from "react";
-import { Layout, Menu, Alert, Typography } from "antd";
-import {
-  SoundOutlined,
-  CustomerServiceOutlined,
-  SettingOutlined,
-} from "@ant-design/icons";
+import { Button } from "@heroui/react";
+import { Headphones, Send, Settings } from "lucide-react";
 import type { KanamiApi } from "../useKanami";
 import { S } from "../strings";
-import StatusBar from "./StatusBar";
-import SendPanel from "./SendPanel";
-import ReceivePanel from "./ReceivePanel";
-import SettingsPanel from "./SettingsPanel";
-import PendingModal from "./PendingModal";
+import ErrorBanner from "../shared/ErrorBanner";
+import PendingModal from "../shared/PendingModal";
+import ReceivePanel from "../shared/ReceivePanel";
+import SendPanel from "../shared/SendPanel";
+import SettingsPanel from "../shared/SettingsPanel";
+import StatusBar from "../shared/StatusBar";
 
-const { Sider, Content } = Layout;
+const TABS = [
+  { key: "send", label: S.navSend, icon: Send },
+  { key: "receive", label: S.navReceive, icon: Headphones },
+  { key: "settings", label: S.navSettings, icon: Settings },
+] as const;
 
-/// 桌面端主界面。
-///
-/// 结构按共识：三个 Tab + 顶部常驻状态条。
-/// 状态条让用户随时看到「我正在发什么、正在收什么」，
-/// 不用来回切页才知道全局状态。
+type TabKey = (typeof TABS)[number]["key"];
+
+/// 桌面端主界面：侧边导航 + 顶部常驻状态条 + 共享面板。
 export default function DesktopApp({ k }: { k: KanamiApi }) {
-  const [tab, setTab] = useState("send");
+  const [tab, setTab] = useState<TabKey>("send");
 
   return (
-    <Layout style={{ height: "100%" }}>
-      <Sider width={200} theme="light" style={{ borderRight: "1px solid var(--kanami-border)" }}>
-        <div style={{ padding: "20px 20px 12px" }}>
-          <Typography.Title level={4} style={{ margin: 0 }}>
-            {S.appName}
-          </Typography.Title>
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            {S.tagline}
-          </Typography.Text>
+    <div className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
+      <aside className="flex w-56 shrink-0 flex-col gap-6 border-r border-separator bg-surface p-4">
+        <div>
+          <h1 className="text-xl font-semibold">{S.appName}</h1>
+          <p className="mt-0.5 text-xs text-muted">{S.tagline}</p>
         </div>
-        <Menu
-          mode="inline"
-          selectedKeys={[tab]}
-          onClick={(e) => setTab(e.key)}
-          style={{ borderInlineEnd: "none" }}
-          items={[
-            { key: "send", icon: <SoundOutlined />, label: S.navSend },
-            { key: "receive", icon: <CustomerServiceOutlined />, label: S.navReceive },
-            { key: "settings", icon: <SettingOutlined />, label: S.navSettings },
-          ]}
-        />
-      </Sider>
+        <nav className="flex flex-col gap-1">
+          {TABS.map((t) => (
+            <Button
+              key={t.key}
+              className="justify-start"
+              fullWidth
+              variant={tab === t.key ? "secondary" : "ghost"}
+              onPress={() => setTab(t.key)}
+            >
+              <t.icon className="size-4" />
+              {t.label}
+            </Button>
+          ))}
+        </nav>
+      </aside>
 
-      <Layout>
+      <div className="flex min-w-0 flex-1 flex-col">
         <StatusBar k={k} />
-        <Content className="desktop-content">
-          {k.error && (
-            <Alert
-              type="warning"
-              showIcon
-              closable
-              onClose={k.clearError}
-              message={k.error}
-              style={{ marginBottom: 16 }}
-            />
-          )}
-
-          {tab === "send" && <SendPanel k={k} />}
-          {tab === "receive" && <ReceivePanel k={k} />}
-          {tab === "settings" && <SettingsPanel k={k} />}
-        </Content>
-      </Layout>
+        <main className="flex-1 overflow-y-auto p-5">
+          <div className="mx-auto w-full max-w-3xl">
+            <ErrorBanner k={k} />
+            {tab === "send" && <SendPanel k={k} />}
+            {tab === "receive" && <ReceivePanel k={k} />}
+            {tab === "settings" && <SettingsPanel k={k} />}
+          </div>
+        </main>
+      </div>
 
       <PendingModal k={k} />
-    </Layout>
+    </div>
   );
 }
