@@ -97,7 +97,7 @@ cargo run -p kanami-net --example e2e         # 真实 UDP 端到端
 
 ## 发布
 
-推一个 `v` 开头的 tag 会触发 `.github/workflows/release.yml`，自动构建并发布 GitHub Release：
+推一个 `v` 开头的 tag 会触发 `.github/workflows/release.yml` 和 `.github/workflows/android-release.yml`，自动构建并发布 GitHub Release：
 
 ```bash
 git tag v0.1.0
@@ -107,6 +107,7 @@ git push origin v0.1.0
 - macOS（Apple Silicon）：`.dmg`
 - Windows（x64）：`.msi` / `.exe`
 - Linux（x64）：`.deb` / `.rpm` / `.AppImage`
+- Android（arm64）：`.apk`（使用仓库 Secrets 中的调试签名密钥）
 
 也可以在 GitHub Actions 页面手动运行 Release workflow 并填写 tag。
 
@@ -125,4 +126,4 @@ git push origin v0.1.0
 - 桌面端另需 cmake + nasm（编 libopus）
 - Android 另需 NDK 27 + JDK 21（见 `scripts/android-env.sh`）
 
-三端桌面产物由 GitHub Actions 的 Release workflow 构建；Android 安装包仍在本地构建（需要 Android SDK/NDK）。
+三端桌面产物由 GitHub Actions 的 Release workflow 构建；Android APK 由 Android Release workflow 构建，签名密钥放在仓库 Secrets 中。

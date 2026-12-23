@@ -85,6 +85,7 @@ jobs:
             - macOS（Apple Silicon）：`.dmg`
             - Windows（x64）：`.msi` / `.exe`
             - Linux（x64）：`.deb` / `.rpm` / `.AppImage`
+            - Android（arm64）：`.apk`
 
             本版本由 GitHub Actions 自动构建。
           releaseDraft: false

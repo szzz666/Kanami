@@ -1,0 +1,119 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 局域网音频传输的必需品 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!--
+        局域网访问权限（Android 16 / API 36 起是运行时权限）。
+
+        这一条不加，应用的局域网流量会被系统整体拦掉：TCP 连不上、
+        UDP 收不到，而 INTERNET 权限明明是 granted，界面上也看不出异常。
+        实测在 API 37 的设备上，「Mac 连不上手机的应用端口、
+        手机应用也连不出局域网」的全部症状都源于此。
+
+        注意权限名是 ACCESS_LOCAL_NETWORK（不是 LOCAL_NETWORK_ACCESS），
+        本项目的 Java 侧在启动时会主动申请这个运行时权限。
+    -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <!-- 发现局域网设备：Android 12 起 mDNS/组播需要这些 -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation" />
+    <!-- 麦克风采集 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <!--
+        系统声音采集（AudioPlaybackCapture）。
+
+        API 29+ 起可用，底层走 remote_submix 混音路由。
+        需要 MediaProjection 的授权令牌——那个必须每次由用户确认，
+        无法预先申请或记住。
+    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+
+    <!-- 锁屏后继续播放依赖前台服务 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!--
+        开机自启与后台保活。
+
+        RECEIVE_BOOT_COMPLETED 让应用能在开机后重建保活服务；
+        REQUEST_IGNORE_BATTERY_OPTIMIZATIONS 用于把应用加入
+        电池优化白名单——不加的话厂商 ROM 会在息屏几分钟后
+        冻结音频线程，表现为「听着听着突然没声了」。
+    -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!-- AndroidTV support -->
+    <uses-feature android:name="android.software.leanback" android:required="false" />
+
+    <application
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:theme="@style/Theme.kanami"
+        android:usesCleartextTraffic="${usesCleartextTraffic}">
+        <activity
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
+            android:launchMode="singleTask"
+            android:label="@string/main_activity_title"
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <!-- AndroidTV support -->
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 锁屏保活：接收音频时以前台服务形式运行 -->
+        <service
+            android:name=".PlaybackService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+
+        <!--
+            系统声音采集时的前台服务。
+
+            Android 14 起强制要求：调用 MediaProjection 前必须先起一个
+            foregroundServiceType=mediaProjection 的服务，否则
+            getMediaProjection() 直接抛 SecurityException。
+        -->
+        <service
+            android:name=".CaptureService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+
+        <!--
+            开机自启：手机上电后自动恢复后台保活服务。
+
+            directBootAware=false 是刻意的：加密存储里的 SharedPreferences
+            在用户解锁前读不到，而我们需要读「上次是否有活跃会话」。
+        -->
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true"
+            android:enabled="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <provider
+          android:name="androidx.core.content.FileProvider"
+          android:authorities="${applicationId}.fileprovider"
+          android:exported="false"
+          android:grantUriPermissions="true">
+          <meta-data
+            android:name="android.support.FILE_PROVIDER_PATHS"
+            android:resource="@xml/file_paths" />
+        </provider>
+    </application>
+</manifest>

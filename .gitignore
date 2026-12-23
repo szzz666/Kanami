@@ -9,7 +9,10 @@ dist/
 
 # Tauri
 src-tauri/target/
-src-tauri/gen/
+# Android 工程源码要入库，CI 才能打出带自定义前台服务/权限申请的 APK；
+# 构建产物、Gradle 缓存、本地 SDK 路径仍由 gen/android 下自己的 .gitignore 忽略。
+src-tauri/gen/*
+!src-tauri/gen/android/
 
 # macOS
 .DS_Store
